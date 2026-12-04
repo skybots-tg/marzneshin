@@ -10,6 +10,11 @@ packet-up, которыми режется частота запросов: ``sc
 
 Обе беды правятся здесь, без правки site-packages: подклассы V2Data и
 XrayConfig собирают ``extra``/``splithttpSettings`` заново.
+
+Здесь же VLESS Encryption (ML-KEM-768 + X25519): v2share о нём не знает и в
+xray-конфиг всегда пишет ``encryption: none``. Ключ клиента хоста идёт в
+ссылку параметром ``encryption`` и в ``users[].encryption`` outbound-а —
+так шифруется содержимое, когда плечо до ноды идёт открытым HTTP.
 """
 
 from __future__ import annotations
@@ -82,9 +87,18 @@ def xhttp_extra(settings: V2SplitHttpSettings, headers: dict | None) -> dict:
     )
 
 
+VLESS_ENCRYPTION_PREFIX = "mlkem768x25519plus."
+
+
+@dataclass
 class ShareData(V2Data):
+    # Ключ клиента VLESS Encryption (``mlkem768x25519plus.…``), None — без него
+    vless_encryption: Optional[str] = None
+
     def _apply_trojan_vless_transport(self, payload):
         super()._apply_trojan_vless_transport(payload)
+        if self.protocol == "vless" and self.vless_encryption:
+            payload["encryption"] = self.vless_encryption
         # v2share кладёт extra только для splithttp с настройками
         if "extra" not in payload:
             return
@@ -105,16 +119,31 @@ class ShareXrayConfig(XrayConfig):
         # каждое звено ищем по тегу (тег outbound = remark звена).
         link = data
         while link is not None:
+            outbound = next(
+                (o for o in outbounds if o.get("tag") == link.remark), None
+            )
             settings = link.splithttp_settings
-            if link.transport_type == "splithttp" and settings is not None:
-                for outbound in outbounds:
-                    stream = outbound.get("streamSettings") or {}
-                    xhttp = stream.get("splithttpSettings")
-                    if outbound["tag"] == link.remark and xhttp is not None:
-                        _tune_xhttp_settings(xhttp, settings)
-                        break
+            if (
+                outbound is not None
+                and link.transport_type == "splithttp"
+                and settings is not None
+            ):
+                xhttp = (outbound.get("streamSettings") or {}).get(
+                    "splithttpSettings"
+                )
+                if xhttp is not None:
+                    _tune_xhttp_settings(xhttp, settings)
+            encryption = getattr(link, "vless_encryption", None)
+            if outbound is not None and link.protocol == "vless" and encryption:
+                _set_vless_encryption(outbound, encryption)
             link = link.next
         return outbounds
+
+
+def _set_vless_encryption(outbound: dict, encryption: str) -> None:
+    for vnext in (outbound.get("settings") or {}).get("vnext", []):
+        for user in vnext.get("users", []):
+            user["encryption"] = encryption
 
 
 def _tune_xhttp_settings(xhttp: dict, settings: V2SplitHttpSettings) -> None:

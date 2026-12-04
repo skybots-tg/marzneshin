@@ -45,6 +45,7 @@ from app.utils.fleet_taxonomy import flag_to_iso
 from app.utils.keygen import gen_uuid, gen_password, generate_curve25519_pbk
 from app.utils.system import get_public_ip, readable_size
 from app.utils.xhttp_share import (
+    VLESS_ENCRYPTION_PREFIX,
     ShareData,
     ShareXrayConfig,
     SplitHttpSettings as V2SplitHttpSettings,
@@ -76,6 +77,24 @@ handlers_templates = {
     SingBoxConfig: SINGBOX_SUBSCRIPTION_TEMPLATE
     or resources.files("app.templates") / "sing-box.json",
 }
+
+# Форматы, в которых есть куда положить ключ VLESS Encryption. Clash и
+# sing-box его не передают: хост с шифрованием там был бы нерабочим, и его
+# в такую подписку не кладём.
+VLESS_ENCRYPTION_HANDLERS = (LinksConfig, ShareXrayConfig)
+
+
+def host_vless_encryption(host) -> str | None:
+    """Ключ клиента VLESS Encryption, если хост его раздаёт."""
+    if not getattr(host, "mlkem_enabled", False):
+        return None
+    key = getattr(host, "mlkem_public_key", None) or ""
+    protocol = (
+        host.inbound.protocol.value if host.inbound else host.host_protocol
+    )
+    if protocol != "vless" or not key.startswith(VLESS_ENCRYPTION_PREFIX):
+        return None
+    return key
 
 
 def generate_subscription_template(
@@ -218,6 +237,9 @@ def generate_subscription(
             user.id,
             format_variables,
             chaining_support=subscription_handler.chaining_support,
+            vless_encryption_support=isinstance(
+                subscription_handler, VLESS_ENCRYPTION_HANDLERS
+            ),
             hosts=hosts,
             service_ids=service_ids,
             data_limit_reached=data_limit_reached,
@@ -380,6 +402,7 @@ def generate_user_configs(
     data_limit_reached: bool = False,
     node_coefficients: dict[int, float] | None = None,
     subscription_settings: SubscriptionSettings | None = None,
+    vless_encryption_support: bool = True,
 ) -> Union[List, str]:
     """
     Generate user configs from hosts.
@@ -391,6 +414,8 @@ def generate_user_configs(
         node_coefficients: Mapping of node_id -> usage_coefficient
         subscription_settings: Pre-loaded settings; required to apply the
             adblock-suffix feature (otherwise it is silently skipped).
+        vless_encryption_support: False for formats that cannot carry the
+            VLESS Encryption key — such hosts are left out there.
     """
     salt = secrets.token_hex(8)
     configs = []
@@ -409,6 +434,8 @@ def generate_user_configs(
             continue
         chained_hosts = [c.chained_host for c in host.chain]
         if chained_hosts and not chaining_support:
+            continue
+        if not vless_encryption_support and host_vless_encryption(host):
             continue
         data = create_config(
             host, key, format_variables, salt, user_id, chained_hosts,
@@ -633,6 +660,7 @@ def create_config(
         shadowtls_version=host.shadowtls_version
         or inbound.get("shadowtls_version"),
         weight=host.weight,
+        vless_encryption=host_vless_encryption(host),
         xray_noises=(
             [XrayNoise(**noise) for noise in host.udp_noises]
             if host.udp_noises
