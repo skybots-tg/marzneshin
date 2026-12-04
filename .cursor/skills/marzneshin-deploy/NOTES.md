@@ -1,5 +1,25 @@
 # Operational notes
 
+## 2026-12-04 — VLESS Encryption в подписке, второй ELITE WEB EE (хост 578)
+
+С 02.12 из РФ до EE-1 режут порты, на которые хостинг IHC шлёт открытый HTTP (80–82/443/8080);
+SSLProxyEngine на хостинге включает только поддержка, так что https для плеча хостинг → нода нет.
+Вместо этого VLESS Encryption (ML-KEM-768 + X25519): содержимое шифрует сам xray, транспорт тот же.
+`mlkem_enabled` у хостов был и раньше, но v2share в ссылку ключ не кладёт и в xray JSON пишет
+`encryption: none` — хост 102 «MLKEM-БЕТА» поэтому и не работал. 7756ed6: `host_vless_encryption()`
+в `app/utils/share.py`, `ShareData.vless_encryption` и `ShareXrayConfig` в `app/utils/xhttp_share.py`;
+clash/sing-box такой хост не получают.
+
+Ключи хоста — строки xray: `mlkem_public_key` = клиентский `encryption`
+(`mlkem768x25519plus.random.0rtt.…`), `mlkem_private_key` = серверный `decryption` в `settings`
+инбаунда на ноде. API при создании хоста генерирует свою пару (`MLKEM_MODE` native, 1rtt), поэтому
+готовую пару под инбаунд записывать SQL; последующий PUT через API её сохраняет. Инбаунд с
+`decryption` пускает только клиентов с ключом — заводить отдельным входом рядом со старым.
+
+Сделано: нода 49 (marznode2 на EE-1), инбаунд 497 `EE-IHC-XHTTP-ML` :91 → direct, только в сервисе 9;
+хост 578 «🇪🇪📶 ELITE WEB 2 [GB] - EE», вес 139 (сразу за 550). host_health из РФ: сайты 3/3, YouTube 3/3;
+tcpdump на EE-1: в старом плече видны имена сайтов, в новом нет.
+
 ## 2026-11-02 — CVE-2026-98432 и `ipopt-guard` на всём парке
 
 Ядро: SYN с IPv4-опцией Record Route/Timestamp кладёт её в `ireq_opt`, повторный SYN в гонке с
