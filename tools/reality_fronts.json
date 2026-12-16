@@ -24,7 +24,7 @@
   "107.189.18.78":  {"front": "www.bol.com",        "geo": "NL Заандам (ярлык FI-2)"},
   "45.61.135.86":   {"front": "www.wisc.edu",       "geo": "US Лас-Вегас"},
   "216.132.133.3":  {"front": "www.usc.edu",        "geo": "US Лос-Анджелес"},
-  "217.144.102.242": {"front": "www.leiden.edu",    "geo": "NL (адрес Амстердам, машина в ~44 мс от AMS)"},
+  "217.144.102.242": {"front": "www.utwente.nl",    "geo": "NL (адрес Амстердам, машина в ~44 мс от AMS); с 16.12 вместо www.leiden.edu (TLS 5–9 с), leiden оставлен в serverNames"},
   "217.146.76.253": {"front": "www.kaup24.ee",      "geo": "EE Таллин, Cloudflare (elisa 01.10 и postimees 01.11 банили IP ноды)"},
   "38.244.208.127": {"front": "www.aalto.fi",       "geo": "FI Хельсинки (домен за US CDN)"},
   "2.57.242.209":   {"front": "www.k-ruoka.fi",     "geo": "FI Хельсинки (домен за GB CDN)"},

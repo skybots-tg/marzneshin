@@ -1,5 +1,24 @@
 # Operational notes
 
+## 2026-12-16 — NL-3: www.leiden.edu тянет TLS 5–9 с, фронт → www.utwente.nl
+
+**Симптом.** host_health: все 10 хостов NL-3 (FAST 3 NL-3 и мосты `RU->NL-3` с 8 входов) «с перебоями»,
+у 510 «рукопожатие с SNI www.leiden.edu: таймаут»; DeepScan из КЗ — все NL-3 мертвы. С ноды и из РФ
+TCP до 132.229.92.35 за 40 мс, а TLS 4,7–8,8 с или таймаут — тормозит сам сайт. `#FrontReach` молчит:
+он меряет только TCP-connect и SYN-SENT.
+
+**Выбор.** `www.universiteitleiden.nl` без h2 — отказ. С NL-3 TLS 1.3 + X25519 + h2 и свой сертификат:
+tudelft, utwente, marktplaats, ns, ah, hema, coolblue. На чужое имя `www.leiden.edu` TLS 1.3 + h2 отдал
+только `www.utwente.nl` (130.89.12.12, сеть университета, 76 мс; сертификат WebHare по умолчанию), поэтому
+фаза 2 входов не нужна, как с kaup24 на EE-1. Из РФ (Webhost1 RU-1) utwente 0,11–0,17 с.
+
+**Сделано (~12:01 UTC).** Одной раскаткой через функции `reality_front_apply` (verify_front, finish):
+`Netherlands-3` serverNames `[www.utwente.nl, www.leiden.edu]`, dest `www.utwente.nl:443`; бэкап
+`/var/lib/marznode/xray_config.json.bak-20261216-120109`; инбаунд 430 sni синхронизирован. Хост 510 sni был
+NULL (случайный выбор из списка инбаунда) — выставлен `www.utwente.nl`, чтобы клиент слал имя с совпадающим
+сертификатом. Входы шлют `www.leiden.edu` (nl3-out на 8 входах) — работает; перевести их на utwente можно
+фазой 2 ночью (рестарт каждого входа). REALITY через NL-3: рукопожатие 0,2 с на оба имени; host_health 10/10 OK.
+
 ## 2026-12-16 — CLOSE-WAIT на входах: зависшее рукопожатие с выходом моста, `reality-reaper` закрывает
 
 **Симптом.** На 25 (AdminVPS RU-2) ~08:30 UTC ~330 входящих в CLOSE-WAIT (9443 `RU->FR Bridge` 168,
