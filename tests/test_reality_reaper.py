@@ -6,6 +6,7 @@ ServerHello, and the idle dest socket xray kept for the cut one.
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 
@@ -173,3 +174,73 @@ def test_load_config_merges_every_marznode_on_the_host(tmp_path):
     cfg, errors = rr.load_config(paths + [str(tmp_path / "missing.json")])
     assert rr.dead_after(cfg) == {443: rr.DEAD_SEC, 80: rr.DEAD_SEC_XHTTP}
     assert len(errors) == 1 and "missing.json" in errors[0]
+
+
+# ── hung handshakes with a bridge exit (2026-12-16) ─────────────────────
+#
+# `ss -Htni state established` from DataCheap RU-4 (node 30): its GE-1 leg goes
+# through IHC RU-1 by DNAT, and the exit's server flight never came back (GE-1
+# kept retransmitting 4461 bytes for 16 min) while keepalive ACKs did. Next to it:
+# a live bridge socket to the same exit, a fresh hung one (40 s), a socket to a
+# plain-VLESS outbound that waits for upstream data, and a client on the inbound
+# whose source port happens to equal the exit's port.
+
+SS_EXIT = """\
+0      0      45.150.239.178:60520 93.123.85.191:50443
+\t ts sack cubic wscale:7,7 rto:244 rtt:43.291/16.237 mss:1448 cwnd:10 bytes_sent:1721 bytes_acked:1722 segs_out:15 segs_in:13 data_segs_out:2 data_segs_in:1 lastsnd:466036 lastrcv:466036 lastack:14692
+0      0      45.150.239.178:44410 93.123.85.191:50443
+\t ts sack cubic mss:1448 bytes_sent:2366 bytes_acked:2367 bytes_received:6345 lastsnd:86449 lastrcv:86449 lastack:5000
+0      0      45.150.239.178:41002 93.123.85.191:50443
+\t ts sack cubic mss:1448 bytes_sent:1721 bytes_acked:1722 lastsnd:40000 lastrcv:40000 lastack:40000
+0      0      45.150.239.178:41100 198.51.100.7:8080
+\t ts sack cubic mss:1448 bytes_sent:900 bytes_acked:901 lastsnd:900000 lastrcv:900000 lastack:30000
+0      0      [::ffff:45.150.239.178]:16443 [::ffff:93.123.85.191]:50443
+\t ts sack cubic mss:1448 bytes_sent:900 bytes_acked:901 lastsnd:900000 lastrcv:900000 lastack:30000
+"""
+
+CFG_EXIT = {
+    "inbounds": [{"tag": "RU->GE-1 Bridge", "port": 16443, "streamSettings": {
+        "network": "tcp", "security": "reality", "realitySettings": {"dest": "api-maps.yandex.ru:443"}}}],
+    "outbounds": [
+        {"tag": "ge-1-out", "protocol": "vless", "settings": {"vnext": [{"address": "93.123.85.191", "port": 50443}]},
+         "streamSettings": {"network": "tcp", "security": "reality"}},
+        {"tag": "tls-out", "protocol": "trojan", "settings": {"servers": [{"address": "[2001:db8::7]", "port": "443"}]},
+         "streamSettings": {"security": "tls"}},
+        {"tag": "plain-out", "protocol": "vless", "settings": {"vnext": [{"address": "198.51.100.7", "port": 8080}]},
+         "streamSettings": {"network": "tcp", "security": "none"}},
+        {"tag": "direct", "protocol": "freedom"},
+        {"tag": "templated", "protocol": "vless", "settings": {"vnext": [{"address": "x", "port": "${PORT}"}]},
+         "streamSettings": {"security": "reality"}},
+    ],
+}
+
+
+def test_bridge_exits_are_reality_and_tls_servers_only():
+    assert rr.bridge_exits(CFG_EXIT) == {("93.123.85.191", 50443): "ge-1-out", ("2001:db8::7", 443): "tls-out"}
+
+
+def test_hung_exit_is_a_handshake_that_never_got_a_byte():
+    hung = rr.hung_exit(rr.parse_ss(SS_EXIT), set(rr.bridge_exits(CFG_EXIT)), IDLE, inbound_ports={16443})
+    # 466 s with nothing back: yes; live socket with the server flight: no; 40 s: not yet;
+    # the plain-VLESS outbound may wait for data: not an exit; the client on :16443: never.
+    assert [s["local"] for s in hung] == [("45.150.239.178", 60520)]
+    assert rr.kill_filter(hung) == "( sport = :60520 and dport = :50443 and dst 93.123.85.191 )"
+
+
+def test_by_exit_top_names_outbound_tags():
+    hung = rr.hung_exit(rr.parse_ss(SS_EXIT), set(rr.bridge_exits(CFG_EXIT)), IDLE, inbound_ports={16443})
+    assert rr.by_exit_top(hung, rr.bridge_exits(CFG_EXIT)) == "ge-1-out 1"
+    assert rr.by_exit_top(hung, {}) == "93.123.85.191:50443 1"
+
+
+def test_load_config_keeps_outbounds_of_every_marznode(tmp_path):
+    (tmp_path / "marznode").mkdir()
+    (tmp_path / "marznode2").mkdir()
+    (tmp_path / "marznode" / "xray_config.json").write_text(json.dumps(CFG_EXIT))
+    (tmp_path / "marznode2" / "xray_config.json").write_text(
+        '{"inbounds": [], "outbounds": [{"tag": "ee", "settings": {"vnext": [{"address": "203.0.113.9", "port": 443}]},'
+        ' "streamSettings": {"security": "reality"}}]}')
+    cfg, errors = rr.load_config(sorted(str(p) for p in tmp_path.glob("marznode*/xray_config.json")))
+    assert not errors
+    assert rr.bridge_exits(cfg)[("203.0.113.9", 443)] == "ee"
+    assert ("93.123.85.191", 50443) in rr.bridge_exits(cfg)

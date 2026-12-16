@@ -48,6 +48,22 @@ and never reuses an HTTP/1.1 one. Other transports get an hour: VLESS over raw
 TCP with Vision splice lets a session idle up to 8 h, and a phone's push channel
 inside it can stay quiet for ~30 min between heartbeats.
 
+Hung handshakes with a bridge exit (since 2026-12-16). A VLESS inbound hands
+its connection to the outbound in the same goroutine (``DispatchLink``), and the
+outbound's REALITY/TLS client handshake (``UClient`` → ``HandshakeContext``) has
+no deadline. When Russia drops the exit's server flight on the way back — the
+ClientHello gets through and is ACKed, the ServerHello never arrives, pure ACKs
+still pass — keepalive probes are answered and the handshake waits for as long
+as the exit's own socket lives (DataForest GE-1 via IHC RU-1: ~16 min of
+retransmits) or for good, if something on the path keeps answering. The client
+gives up and sends FIN; xray does not read its socket until the dial returns, so
+it sits in CLOSE-WAIT. On 2026-12-16 AdminVPS RU-2 (node 25) held ~330 of them
+(9443 → FR, 8443 → FI, median 19 h, oldest 5.4 days), and Webhost1 RU-1 (40)
+had 45 such exit sockets to GE-1 at once. What counts as hung: an established
+socket to the address and port of a REALITY/TLS outbound that has not received a
+single byte for ``IDLE_SEC`` — a live exit answers the hello in one round trip.
+Closing it fails the handshake: xray redials or gives up and closes the client.
+
 The node half is stdlib-only (no marz_common, no _secrets.py): it runs from a
 systemd timer on the node itself every five minutes, so a node the panel cannot
 reach still cleans up after itself. One journal line per run that closed
@@ -103,16 +119,39 @@ def reality_inbounds(cfg: dict) -> dict[int, tuple[str, int] | None]:
 
 
 def load_config(paths: list[str]) -> tuple[dict, list[str]]:
-    """One config holding the inbounds of every readable file, and the errors of the rest."""
+    """One config holding the inbounds and outbounds of every readable file, and the errors of the rest."""
     inbounds: list[dict] = []
+    outbounds: list[dict] = []
     errors: list[str] = []
     for path in paths:
         try:
             with open(path) as fh:
-                inbounds += json.load(fh).get("inbounds") or []
+                cfg = json.load(fh)
+            inbounds += cfg.get("inbounds") or []
+            outbounds += cfg.get("outbounds") or []
         except (OSError, ValueError, AttributeError) as e:
             errors.append(f"{path}: {e}")
-    return {"inbounds": inbounds}, errors
+    return {"inbounds": inbounds, "outbounds": outbounds}, errors
+
+
+def bridge_exits(cfg: dict) -> dict[tuple[str, int], str]:
+    """{(server host, port): outbound tag} for every outbound that opens with a REALITY/TLS handshake.
+
+    Only those: the exit answers their ClientHello at once, so silence means a
+    dead path. A plain VLESS/VMess outbound may legitimately wait for upstream data.
+    """
+    out: dict[tuple[str, int], str] = {}
+    for outbound in cfg.get("outbounds") or []:
+        if ((outbound.get("streamSettings") or {}).get("security") or "") not in ("reality", "tls"):
+            continue
+        settings = outbound.get("settings") or {}
+        for server in (settings.get("vnext") or []) + (settings.get("servers") or []):
+            host, port = server.get("address"), server.get("port")
+            if isinstance(port, str) and port.isdigit():
+                port = int(port)
+            if isinstance(host, str) and host and isinstance(port, int):
+                out.setdefault((host.strip("[]"), port), outbound.get("tag") or "?")
+    return out
 
 
 def _loopback(host) -> bool:
@@ -222,6 +261,28 @@ def dead_inbound(socks: list[dict], limits: dict[int, int]) -> list[dict]:
     return out
 
 
+def hung_exit(socks: list[dict], exits: set[tuple[str, int]], idle_ms: int,
+              inbound_ports: set[int] = frozenset()) -> list[dict]:
+    """Sockets to a bridge exit that never got a byte back: a handshake the path ate.
+
+    ``lastrcv`` of a socket that received nothing counts from the connect, so it
+    is the handshake's age. A socket on an inbound port is a client, never ours.
+    """
+    return [
+        s for s in socks
+        if s["peer"] in exits and s["local"][1] not in inbound_ports
+        and not s["info"].get("bytes_received") and s["info"].get("lastrcv", 0) >= idle_ms
+    ]
+
+
+def by_exit_top(socks: list[dict], tags: dict[tuple[str, int], str], n: int = 5) -> str:
+    counts: dict[str, int] = {}
+    for s in socks:
+        tag = tags.get(s["peer"], f"{s['peer'][0]}:{s['peer'][1]}")
+        counts[tag] = counts.get(tag, 0) + 1
+    return ", ".join(f"{t} {c}" for t, c in sorted(counts.items(), key=lambda x: -x[1])[:n])
+
+
 def _key(s: dict) -> tuple:
     return s["local"], s["peer"]
 
@@ -264,6 +325,11 @@ def _established() -> list[dict]:
     return parse_ss(r.stdout)
 
 
+def _close_wait_count() -> int:
+    r = subprocess.run(["ss", "-Htn", "state", "close-wait"], capture_output=True, text=True, timeout=120)
+    return sum(1 for line in r.stdout.splitlines() if line.strip())
+
+
 def _kill(batch: list[dict]) -> None:
     for i in range(0, len(batch), KILL_CHUNK):
         chunk = batch[i:i + KILL_CHUNK]
@@ -298,29 +364,41 @@ def cmd_run(args) -> int:
     for dest in {d for d in inbounds.values() if d}:
         dests |= _resolve(*dest)
     idle_ms = args.idle * 1000
+    exit_tags: dict[tuple[str, int], str] = {}
+    for (host, port), tag in bridge_exits(cfg).items():
+        for addr in _resolve(host, port):
+            exit_tags.setdefault(addr, tag)
 
     socks = _established()
     stuck, dead, orphans = select(socks, cfg, dests, idle_ms, limits)
-    if not stuck and not dead and not orphans:
+    hung = hung_exit(socks, set(exit_tags), idle_ms, set(limits) | set(inbounds))
+    if not stuck and not dead and not orphans and not hung:
         return 0
     if args.dry_run:
         print(f"reality-reaper: would close {len(stuck)} stuck inbound, {len(dead)} dead inbound "
-              f"({by_port_top(dead)}), {len(orphans)} orphan dest (established {len(socks)})")
+              f"({by_port_top(dead)}), {len(hung)} hung exit handshake ({by_exit_top(hung, exit_tags)}), "
+              f"{len(orphans)} orphan dest (established {len(socks)})")
         return 0
 
-    _kill(stuck + dead)
+    # A hung exit socket holds its client in CLOSE-WAIT; closing it fails the
+    # handshake, and xray then lets the client go (after its redials, if any).
+    close_wait = _close_wait_count() if hung else 0
+    _kill(stuck + dead + hung)
     # xray drops the dest side of a killed pair by itself; what is left is a
     # dest socket whose client went away some other way.
     left = {_key(s) for s in _established()}
     _kill([s for s in orphans if _key(s) in left])
     after = _established()
     alive = {_key(s) for s in after}
-    not_closed = sum(1 for s in stuck + dead if _key(s) in alive)
+    not_closed = sum(1 for s in stuck + dead + hung if _key(s) in alive)
     gone_stuck = sum(1 for s in stuck if _key(s) not in alive)
     gone_dead = sum(1 for s in dead if _key(s) not in alive)
+    gone_hung = sum(1 for s in hung if _key(s) not in alive)
     print(f"reality-reaper: closed {gone_stuck} stuck inbound ({by_port_top(stuck)}), "
           f"{gone_dead} dead inbound ({by_port_top(dead)}), "
-          f"{len(orphans)} orphan dest seen; established {len(socks)} → {len(after)}"
+          + (f"{gone_hung} hung exit handshake ({by_exit_top(hung, exit_tags)}; close-wait {close_wait}), "
+             if hung else "")
+          + f"{len(orphans)} orphan dest seen; established {len(socks)} → {len(after)}"
           + (f"; {not_closed} would not close (ss -K unsupported?)" if not_closed else ""))
     return 0
 
@@ -328,7 +406,7 @@ def cmd_run(args) -> int:
 # ── panel half ───────────────────────────────────────────────────────────
 
 _SERVICE = f"""[Unit]
-Description=Close xray connections stuck in the REALITY hello or with a vanished client
+Description=Close xray connections stuck in a REALITY handshake or with a vanished client
 After=docker.service
 
 [Service]
