@@ -31,19 +31,29 @@ Recv-Q Send-Q            Local Address:Port              Peer Address:Port Proce
 \t cubic rto:204 lastsnd:10 lastrcv:10 lastack:10
 0      0      10.0.0.5:47443   10.20.31.7:40000
 \t cubic rto:204 bytes_received:100
+0      0      [::ffff:132.243.204.199]:47443   [::ffff:10.20.30.42]:51002
+\t cubic rto:204 bytes_sent:812345678 bytes_received:9026 lastsnd:40 lastrcv:1200000 lastack:35
 """
 
 
 def test_parse_pairs_each_socket_with_its_info_line():
     rows = pc.parse_established(SS_OUTPUT)
-    assert [r[2] for r in rows] == [3110258989, 4200, 10, None]
+    assert [r[2] for r in rows] == [3110258989, 4200, 10, None, 1200000]
+    assert [r[3] for r in rows] == [3110252774, 120, 10, None, 35]
     assert rows[0][1] == "[::ffff:176.59.132.47]:47160"
 
 
 def test_hung_socket_is_dropped_and_counted_as_stale():
     by_port, stale = pc.group_live(pc.parse_established(SS_OUTPUT), {47443}, stale_ms=600_000)
-    assert by_port[47443] == {"::ffff:10.20.30.40", "10.20.31.7"}
+    assert by_port[47443] == {"::ffff:10.20.30.40", "10.20.31.7", "::ffff:10.20.30.42"}
     assert stale == {47443: 1}
+
+
+def test_client_that_only_downloads_is_live():
+    """No data from it for 20 min, but it ACKs what it receives: not stale."""
+    by_port, stale = pc.group_live(pc.parse_established(SS_OUTPUT), {47443}, stale_ms=600_000)
+    assert "::ffff:10.20.30.42" in by_port[47443]
+    assert pc.group_live([("1.1.1.1:47443", "2.2.2.2:1", 1200000, None)], {47443}, stale_ms=600_000)[1] == {}
 
 
 def test_ports_outside_xray_are_ignored_even_when_live():
@@ -53,6 +63,6 @@ def test_ports_outside_xray_are_ignored_even_when_live():
 
 def test_socket_without_lastrcv_counts_as_before():
     """An old ss without -i fields must not empty the census."""
-    by_port, stale = pc.group_live([("10.0.0.5:47443", "10.20.31.7:40000", None)], {47443}, stale_ms=1)
+    by_port, stale = pc.group_live([("10.0.0.5:47443", "10.20.31.7:40000", None, None)], {47443}, stale_ms=1)
     assert by_port[47443] == {"10.20.31.7"}
     assert not stale

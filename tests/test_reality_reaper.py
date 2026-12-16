@@ -81,3 +81,80 @@ def test_install_script_carries_units_and_runs_once():
     assert "OnCalendar=*:04/5" in script
     assert "systemctl enable --now reality-reaper.timer" in script
     assert script.index("run --dry-run") < script.index("systemctl start reality-reaper.service")
+
+
+# ── dead clients after the handshake (2026-12-16) ───────────────────────
+#
+# `ss -Htni state established` from AdminVPS RU-2 (node 25), addresses changed:
+# a vanished XHTTP client (weeks without a segment), a client that only
+# downloads (no data for 20 min, but ACKs a moment ago), an XHTTP socket quiet
+# for 9 min, a raw-TCP REALITY handshake cut after the server flight (node 14
+# shape) at 30 min and at 61 min, marznode's API call on loopback, and a socket
+# whose info line lacks the counters.
+
+SS_DEAD = """\
+0      0      [::ffff:198.51.100.25]:8443    [::ffff:203.0.113.10]:41613
+\t cubic mss:1448 bytes_sent:440988 bytes_acked:416004 bytes_received:38843 segs_out:439 segs_in:292 data_segs_in:117 lastsnd:2670211743 lastrcv:2670203576 lastack:2670203576
+0      0      [::ffff:198.51.100.25]:8443    [::ffff:203.0.113.11]:29936
+\t cubic mss:1448 bytes_sent:812345678 bytes_acked:812300000 bytes_received:9026 lastsnd:40 lastrcv:1200000 lastack:35
+0      0      [::ffff:198.51.100.25]:12515   [::ffff:203.0.113.12]:43774
+\t cubic mss:1448 bytes_sent:10729 bytes_acked:10729 bytes_received:3577 lastsnd:540000 lastrcv:540000 lastack:539950
+0      0      [::ffff:198.51.100.25]:12520   [::ffff:203.0.113.13]:47160
+\t cubic mss:1448 bytes_sent:5912 bytes_acked:5912 bytes_received:1891 lastsnd:1800000 lastrcv:1800020 lastack:1799000
+0      0      [::ffff:198.51.100.25]:12520   [::ffff:203.0.113.14]:21980
+\t cubic mss:1448 bytes_sent:5912 bytes_acked:5912 bytes_received:1891 lastsnd:3660000 lastrcv:3660030 lastack:3659000
+0      0      127.0.0.1:12520   127.0.0.1:50000
+\t cubic mss:65483 bytes_sent:10 bytes_received:10 lastsnd:9999999 lastrcv:9999999 lastack:9999999
+0      0      [::ffff:198.51.100.25]:8443    [::ffff:203.0.113.15]:5000
+\t cubic mss:1448 bytes_sent:100 bytes_received:100
+"""
+
+CFG_DEAD = {"inbounds": [
+    {"tag": "RU->FL Bridge (XHTTP)", "port": 8443, "streamSettings": {
+        "network": "xhttp", "security": "reality", "realitySettings": {"dest": "api-maps.yandex.ru:443"}}},
+    {"tag": "RU->GE-1 Bridge (XHTTP)", "port": "12515", "streamSettings": {
+        "network": "splithttp", "security": "reality", "realitySettings": {"dest": "api-maps.yandex.ru:443"}}},
+    {"tag": "RU Direct", "port": 12520, "streamSettings": {
+        "network": "tcp", "security": "reality", "realitySettings": {"dest": "api-maps.yandex.ru:443"}}},
+    {"tag": "ws plain", "port": 2096, "streamSettings": {"network": "ws", "security": "none"}},
+    {"tag": "API", "listen": "127.0.0.1", "port": 62051, "protocol": "dokodemo-door"},
+    {"tag": "range", "port": "1000-2000", "streamSettings": {"network": "xhttp"}},
+]}
+
+
+def test_dead_after_gives_xhttp_ten_minutes_and_the_rest_an_hour():
+    assert rr.dead_after(CFG_DEAD) == {8443: rr.DEAD_SEC_XHTTP, 12515: rr.DEAD_SEC_XHTTP,
+                                       12520: rr.DEAD_SEC, 2096: rr.DEAD_SEC}
+    assert rr.DEAD_SEC_XHTTP == 600 and rr.DEAD_SEC == 3600
+
+
+def test_dead_inbound_takes_only_clients_silent_past_their_ports_limit():
+    dead = rr.dead_inbound(rr.parse_ss(SS_DEAD), rr.dead_after(CFG_DEAD))
+    # vanished XHTTP client: yes; download-only client (ACKs a moment ago): no;
+    # XHTTP quiet 9 min: not yet; raw TCP cut hello at 30 min: not yet, at 61 min:
+    # yes; loopback: never; no counters printed (zero): no.
+    assert [s["peer"] for s in dead] == [("203.0.113.10", 41613), ("203.0.113.14", 21980)]
+
+
+def test_lastrcv_alone_never_makes_a_socket_dead():
+    sock = {"local": ("198.51.100.25", 8443), "peer": ("203.0.113.11", 1),
+            "info": {"lastrcv": 10**9, "lastack": 599_999}}
+    assert rr.dead_inbound([sock], {8443: 600}) == []
+    sock["info"]["lastack"] = 600_000
+    assert rr.dead_inbound([sock], {8443: 600}) == [sock]
+
+
+def test_select_does_not_count_a_stuck_hello_twice():
+    socks = rr.parse_ss(SS)  # node 47 sample: the cut hello on :22443 is silent 28 min
+    stuck, dead, orphans = rr.select(socks, CFG, {("87.250.251.134", 443)}, IDLE,
+                                     limits={12520: 600, 22443: 600})
+    assert [s["peer"] for s in stuck] == [("94.25.172.254", 16220)]
+    # 5.18.40.119 on :12520 is silent 15 min, a dead client; the cut hello is not repeated.
+    assert [s["peer"] for s in dead] == [("5.18.40.119", 15268)]
+    assert [s["local"] for s in orphans] == [("178.57.222.142", 32870)]
+
+
+def test_kill_filter_handles_dead_sockets_like_stuck_ones():
+    dead = rr.dead_inbound(rr.parse_ss(SS_DEAD), rr.dead_after(CFG_DEAD))
+    assert rr.kill_filter(dead) == ("( sport = :8443 and dport = :41613 and dst 203.0.113.10 ) or "
+                                    "( sport = :12520 and dport = :21980 and dst 203.0.113.14 )")

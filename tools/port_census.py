@@ -20,6 +20,12 @@
 этот сервер абонентам МТС, у которых он не работает. Отброшенные пишутся
 отдельным числом ``stale`` — чтобы видеть, сколько их, а не гадать.
 
+Повисшим сокет считается, только если от клиента не было ни данных, ни ACK
+(``lastrcv`` и ``lastack``): клиент, который только скачивает, данных не шлёт,
+но подтверждает каждый пакет. Тот же признак у сборщика ``reality_reaper.py``,
+который с 16.12.2026 закрывает такие сокеты, — ``stale`` показывает, что он
+ещё не успел убрать.
+
 Ставится на весь парк `port_census_install.py`: systemd-служба и logrotate
 (сутки, три поколения; вчерашний файл остаётся несжатым, его дочитывает сбор).
 """
@@ -45,6 +51,7 @@ DURATION = int(os.environ.get("CENSUS_DURATION", 0))
 # молчит сутками.
 STALE_RCV_SEC = int(os.environ.get("CENSUS_STALE_RCV_SEC", 600))
 _LASTRCV = re.compile(r"\blastrcv:(\d+)")
+_LASTACK = re.compile(r"\blastack:(\d+)")
 
 # С фильтром state колонка State не печатается: Recv-Q Send-Q Local Peer.
 def _split_addr(token: str) -> tuple[str, int] | None:
@@ -80,28 +87,30 @@ def listening_ports() -> set[int]:
     return ports
 
 
-def parse_established(text: str) -> list[tuple[str, str, int | None]]:
-    """Строки ``ss -tni state established`` → (локальный, удалённый, lastrcv мс).
+def parse_established(text: str) -> list[tuple[str, str, int | None, int | None]]:
+    """Строки ``ss -tni state established`` → (локальный, удалённый, lastrcv, lastack), мс.
 
     С ``-i`` у каждого сокета вторая строка с отступом: в ней ``lastrcv`` —
-    сколько миллисекунд назад клиент последний раз прислал данные. Нет поля
-    (старый ss) — None, такой сокет считается живым, как раньше.
+    сколько миллисекунд назад клиент последний раз прислал данные, ``lastack`` —
+    любой сегмент с подтверждением. Нет поля (старый ss или ноль, который ss не
+    печатает) — None, такой сокет считается живым, как раньше.
     """
-    out: list[tuple[str, str, int | None]] = []
+    out: list[tuple[str, str, int | None, int | None]] = []
     for line in text.splitlines()[1:]:
         if not line.strip():
             continue
         if line[0].isspace():
-            if out and out[-1][2] is None:
-                m = _LASTRCV.search(line)
-                if m:
-                    local, peer, _ = out[-1]
-                    out[-1] = (local, peer, int(m.group(1)))
+            if out and out[-1][2] is None and out[-1][3] is None:
+                rcv = _LASTRCV.search(line)
+                ack = _LASTACK.search(line)
+                local, peer, _, _ = out[-1]
+                out[-1] = (local, peer, int(rcv.group(1)) if rcv else None,
+                           int(ack.group(1)) if ack else None)
             continue
         parts = line.split()
         if len(parts) < 4:
             continue
-        out.append((parts[2], parts[3], None))
+        out.append((parts[2], parts[3], None, None))
     return out
 
 
@@ -115,19 +124,19 @@ def snapshot(inbound_ports: set[int]) -> tuple[dict[int, set[str]], dict[int, in
 
 
 def group_live(
-    sockets: list[tuple[str, str, int | None]],
+    sockets: list[tuple[str, str, int | None, int | None]],
     inbound_ports: set[int],
     stale_ms: int | None = None,
 ) -> tuple[dict[int, set[str]], dict[int, int]]:
     stale_ms = STALE_RCV_SEC * 1000 if stale_ms is None else stale_ms
     by_port: dict[int, set[str]] = defaultdict(set)
     stale: dict[int, int] = defaultdict(int)
-    for local_s, peer_s, lastrcv in sockets:
+    for local_s, peer_s, lastrcv, lastack in sockets:
         local = _split_addr(local_s)
         peer = _split_addr(peer_s)
         if not local or not peer or local[1] not in inbound_ports:
             continue
-        if lastrcv is not None and lastrcv > stale_ms:
+        if lastrcv is not None and lastrcv > stale_ms and lastack is not None and lastack > stale_ms:
             stale[local[1]] += 1
             continue
         by_port[local[1]].add(peer[0])
