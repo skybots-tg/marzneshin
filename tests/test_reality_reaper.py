@@ -158,3 +158,18 @@ def test_kill_filter_handles_dead_sockets_like_stuck_ones():
     dead = rr.dead_inbound(rr.parse_ss(SS_DEAD), rr.dead_after(CFG_DEAD))
     assert rr.kill_filter(dead) == ("( sport = :8443 and dport = :41613 and dst 203.0.113.10 ) or "
                                     "( sport = :12520 and dport = :21980 and dst 203.0.113.14 )")
+
+
+def test_load_config_merges_every_marznode_on_the_host(tmp_path):
+    """EE-1 runs marznode2 (IHC gateway, plain XHTTP on :80) next to marznode."""
+    (tmp_path / "marznode").mkdir()
+    (tmp_path / "marznode2").mkdir()
+    (tmp_path / "marznode" / "xray_config.json").write_text(
+        '{"inbounds": [{"port": 443, "streamSettings": {"network": "tcp", "security": "reality"}}]}')
+    (tmp_path / "marznode2" / "xray_config.json").write_text(
+        '{"inbounds": [{"port": 80, "streamSettings": {"network": "xhttp", "security": "none"}},'
+        ' {"port": 55651, "listen": "127.0.0.1"}]}')
+    paths = sorted(str(p) for p in tmp_path.glob("marznode*/xray_config.json"))
+    cfg, errors = rr.load_config(paths + [str(tmp_path / "missing.json")])
+    assert rr.dead_after(cfg) == {443: rr.DEAD_SEC, 80: rr.DEAD_SEC_XHTTP}
+    assert len(errors) == 1 and "missing.json" in errors[0]

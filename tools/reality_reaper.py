@@ -56,6 +56,7 @@ anything; ``status`` reads them.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -64,6 +65,9 @@ import subprocess
 import sys
 
 CONFIG = "/var/lib/marznode/xray_config.json"
+# Every marznode on the host: EE-1 runs a second one (marznode2, the IHC gateway,
+# XHTTP on :80-91) whose inbounds live in /var/lib/marznode2.
+CONFIG_GLOB = "/var/lib/marznode*/xray_config.json"
 IDLE_SEC = 120
 # Total silence from the client (no data, no ACK) after which a socket is dead.
 DEAD_SEC_XHTTP = 600
@@ -96,6 +100,19 @@ def reality_inbounds(cfg: dict) -> dict[int, tuple[str, int] | None]:
         dest = reality.get("dest") or reality.get("target")
         out[port] = _split_dest(dest)
     return out
+
+
+def load_config(paths: list[str]) -> tuple[dict, list[str]]:
+    """One config holding the inbounds of every readable file, and the errors of the rest."""
+    inbounds: list[dict] = []
+    errors: list[str] = []
+    for path in paths:
+        try:
+            with open(path) as fh:
+                inbounds += json.load(fh).get("inbounds") or []
+        except (OSError, ValueError, AttributeError) as e:
+            errors.append(f"{path}: {e}")
+    return {"inbounds": inbounds}, errors
 
 
 def _loopback(host) -> bool:
@@ -265,12 +282,12 @@ def select(socks: list[dict], cfg: dict, dests: set[tuple[str, int]], idle_ms: i
 
 
 def cmd_run(args) -> int:
-    try:
-        with open(CONFIG) as fh:
-            cfg = json.load(fh)
-    except (OSError, ValueError) as e:
-        print(f"reality-reaper: cannot read {CONFIG}: {e}")
-        return 1
+    paths = sorted(glob.glob(CONFIG_GLOB)) or [CONFIG]
+    cfg, errors = load_config(paths)
+    if errors:
+        print("reality-reaper: cannot read " + "; ".join(errors))
+        if len(errors) == len(paths):
+            return 1
     inbounds = reality_inbounds(cfg)
     limits = dead_after(cfg)
     if args.dead is not None:
