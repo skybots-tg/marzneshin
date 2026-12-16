@@ -12,6 +12,14 @@
 «у какого оператора в каком регионе какой сервер работает» — для меток в
 приложении и для ИИ-поддержки.
 
+Считаются только живые соединения: клиент присылал по ним данные за последние
+``STALE_RCV_SEC`` секунд. 16.12.2026 на FAST 1 FR ~50 сокетов из сотовых сетей
+РФ висели в established от 4 до 36 суток: клиент прислал ~1,8 КБ рукопожатия, а
+дальше ТСПУ резал поток, и сервер так и не узнал, что соединения нет. Перепись
+считала их «держит подключение 24 часа в сутки», и ИИ-поддержка советовала
+этот сервер абонентам МТС, у которых он не работает. Отброшенные пишутся
+отдельным числом ``stale`` — чтобы видеть, сколько их, а не гадать.
+
 Ставится на весь парк `port_census_install.py`: systemd-служба и logrotate
 (сутки, три поколения; вчерашний файл остаётся несжатым, его дочитывает сбор).
 """
@@ -21,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import subprocess
 import time
 from collections import defaultdict
@@ -31,6 +40,11 @@ INTERVAL = 60
 # 0 — без срока: так её запускает служба. Срок был нужен, пока перепись
 # жила разовым опытом в nohup и сама должна была остановиться.
 DURATION = int(os.environ.get("CENSUS_DURATION", 0))
+# Сколько клиент может молчать, оставаясь в переписи. Живой телефон с VPN шлёт
+# что-нибудь (пинги мессенджеров, фоновые запросы) куда чаще; повисший сокет
+# молчит сутками.
+STALE_RCV_SEC = int(os.environ.get("CENSUS_STALE_RCV_SEC", 600))
+_LASTRCV = re.compile(r"\blastrcv:(\d+)")
 
 # С фильтром state колонка State не печатается: Recv-Q Send-Q Local Peer.
 def _split_addr(token: str) -> tuple[str, int] | None:
@@ -66,22 +80,58 @@ def listening_ports() -> set[int]:
     return ports
 
 
-def snapshot(inbound_ports: set[int]) -> dict[int, set[str]]:
-    out = subprocess.run(
-        ["ss", "-tn", "state", "established"],
-        capture_output=True, text=True, timeout=30,
-    ).stdout
-    by_port: dict[int, set[str]] = defaultdict(set)
-    for line in out.splitlines()[1:]:
+def parse_established(text: str) -> list[tuple[str, str, int | None]]:
+    """Строки ``ss -tni state established`` → (локальный, удалённый, lastrcv мс).
+
+    С ``-i`` у каждого сокета вторая строка с отступом: в ней ``lastrcv`` —
+    сколько миллисекунд назад клиент последний раз прислал данные. Нет поля
+    (старый ss) — None, такой сокет считается живым, как раньше.
+    """
+    out: list[tuple[str, str, int | None]] = []
+    for line in text.splitlines()[1:]:
+        if not line.strip():
+            continue
+        if line[0].isspace():
+            if out and out[-1][2] is None:
+                m = _LASTRCV.search(line)
+                if m:
+                    local, peer, _ = out[-1]
+                    out[-1] = (local, peer, int(m.group(1)))
+            continue
         parts = line.split()
         if len(parts) < 4:
             continue
-        local = _split_addr(parts[2])
-        peer = _split_addr(parts[3])
+        out.append((parts[2], parts[3], None))
+    return out
+
+
+def snapshot(inbound_ports: set[int]) -> tuple[dict[int, set[str]], dict[int, int]]:
+    """Живые источники по порту и число отброшенных повисших сокетов."""
+    out = subprocess.run(
+        ["ss", "-tni", "state", "established"],
+        capture_output=True, text=True, timeout=30,
+    ).stdout
+    return group_live(parse_established(out), inbound_ports)
+
+
+def group_live(
+    sockets: list[tuple[str, str, int | None]],
+    inbound_ports: set[int],
+    stale_ms: int | None = None,
+) -> tuple[dict[int, set[str]], dict[int, int]]:
+    stale_ms = STALE_RCV_SEC * 1000 if stale_ms is None else stale_ms
+    by_port: dict[int, set[str]] = defaultdict(set)
+    stale: dict[int, int] = defaultdict(int)
+    for local_s, peer_s, lastrcv in sockets:
+        local = _split_addr(local_s)
+        peer = _split_addr(peer_s)
         if not local or not peer or local[1] not in inbound_ports:
             continue
+        if lastrcv is not None and lastrcv > stale_ms:
+            stale[local[1]] += 1
+            continue
         by_port[local[1]].add(peer[0])
-    return by_port
+    return by_port, stale
 
 
 def digest(addr: str) -> str:
@@ -101,7 +151,7 @@ def main() -> None:
     while deadline is None or time.time() < deadline:
         started = time.time()
         try:
-            by_port = snapshot(listening_ports())
+            by_port, stale = snapshot(listening_ports())
             row = {
                 "ts": int(started),
                 "ports": {
@@ -113,6 +163,8 @@ def main() -> None:
                     for p, peers in sorted(by_port.items())
                 },
             }
+            if stale:
+                row["stale"] = {str(p): n for p, n in sorted(stale.items())}
             with open(OUT, "a") as f:
                 f.write(json.dumps(row) + "\n")
         except Exception as e:  # перепись не должна падать из-за одного среза
