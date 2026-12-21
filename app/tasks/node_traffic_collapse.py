@@ -21,6 +21,8 @@ at a working server:
   hidden has no traffic to lose, and saying so twice helps nobody;
 * the collapse has to survive two consecutive checks, so a deploy restarting
   xray for a minute does not count;
+* a node the silence alarm (``node_traffic_monitor``) has already reported is
+  left to it: zero traffic is both alarms at once, and one message is enough;
 * and recovery is reported, so a thread that started with an alarm ends.
 """
 
@@ -29,6 +31,7 @@ import time
 
 from app.marznode.database import node_name as registered_node_name
 from app.marznode.registry import node_registry
+from app.tasks.node_traffic_monitor import silence_reported
 from app.utils.node_traffic_profile import (
     nodes_with_visible_hosts,
     traffic_vs_baseline,
@@ -57,6 +60,11 @@ ALERT_COOLDOWN = 6 * 3600
 
 _streak: dict[int, int] = {}
 _alerted: dict[int, float] = {}
+
+
+def collapse_reported(node_id: int) -> bool:
+    """This alarm has an open episode for the node."""
+    return node_id in _alerted
 
 
 async def check_node_traffic_collapse() -> None:
@@ -89,6 +97,8 @@ async def check_node_traffic_collapse() -> None:
 
         _streak[node_id] = _streak.get(node_id, 0) + 1
         if _streak[node_id] < CONFIRMATIONS:
+            continue
+        if silence_reported(node_id):
             continue
         if now - _alerted.get(node_id, 0.0) < ALERT_COOLDOWN:
             continue

@@ -16,8 +16,17 @@ forty messages each per day about it.
 hour on each of the past days answers that (``node_traffic_profile``). Below
 the floor there, silence is the norm and nothing is said.
 
+*Has the silence cost anything yet?* Ten empty minutes on an exit that moves
+gigabytes an hour is an outage; on an entry that moves a hundred megabytes an
+hour it is the gap between two people's connections. Nodes 30, 41 and 47 went
+quiet for 10-16 minutes dozens of times a day in perfect health and sent a
+hundred messages a day between them (20-21.12.2026). So the wait is measured in
+traffic, not minutes: the alarm speaks once the node has failed to move
+``MISSED_BYTES`` it would normally have moved by now.
+
 What is left is a node that has subscribers, normally moves real traffic at
-this time of day, and has stopped. That is worth a message.
+this time of day, and has stopped. That is worth a message -- one when it
+starts, a reminder twice a day while it lasts, and one when it ends.
 """
 
 import logging
@@ -33,14 +42,24 @@ from app.utils.node_traffic_profile import (
 
 logger = logging.getLogger(__name__)
 
-TRAFFIC_SILENCE_THRESHOLD = 600  # seconds (10 min) without traffic → alert
-TRAFFIC_ALERT_COOLDOWN = 1800  # seconds (30 min) between repeated alerts
+TRAFFIC_SILENCE_THRESHOLD = 600  # seconds (10 min): never sooner than this
+# Usual traffic a silence has to swallow before it is believed: 10 minutes at
+# 1.5 GB/h, an hour at 256 MB/h, four hours at the 64 MB/h floor.
+MISSED_BYTES = 256 << 20
+TRAFFIC_REMIND_EVERY = 12 * 3600  # seconds between reminders in one episode
+# A dead gateway still lets a stray probe through now and then. The episode is
+# over when the node has gone this long without another silence, not at the
+# first byte.
+TRAFFIC_BACK_FOR = 1800  # seconds
 # The profile moves once an hour; the check runs every two minutes. Re-reading
 # it every tick would be two pointless queries a minute against node_usages.
 PROFILE_TTL = 300  # seconds
 
 _last_traffic_ts: dict[int, float] = {}
+# Open episodes: node -> when it was last mentioned, and when it went quiet.
 _last_alert_ts: dict[int, float] = {}
+_silent_since: dict[int, float] = {}
+_back_since: dict[int, float] = {}
 _profile: tuple[float, dict[int, float], set[int]] | None = None
 
 
@@ -59,8 +78,21 @@ def record_node_activity(node_id: int, had_traffic: bool) -> None:
         _last_traffic_ts[node_id] = time.monotonic()
 
 
+def silence_reported(node_id: int) -> bool:
+    """This alarm has an open episode for the node."""
+    return node_id in _last_alert_ts
+
+
+def silence_needed(expected: float) -> float:
+    """Seconds of silence that are news for a node usually this busy."""
+    return max(TRAFFIC_SILENCE_THRESHOLD, MISSED_BYTES / expected * 3600)
+
+
 async def check_node_traffic_silence() -> None:
     """Check all registered nodes for traffic silence and alert."""
+    # Here, not at the top: the collapse alarm imports this module.
+    from app.tasks.node_traffic_collapse import collapse_reported
+
     now = time.monotonic()
     registered_ids = node_registry.list_ids()
     usual, reachable = _context()
@@ -69,14 +101,21 @@ async def check_node_traffic_silence() -> None:
         last_seen = _last_traffic_ts.get(node_id)
 
         if last_seen is None:
-            if node_id not in _last_traffic_ts:
-                _last_traffic_ts[node_id] = now
+            _last_traffic_ts[node_id] = now
             continue
 
         silence_seconds = now - last_seen
 
         if silence_seconds < TRAFFIC_SILENCE_THRESHOLD:
+            if node_id in _last_alert_ts:
+                back = _back_since.setdefault(node_id, now)
+                if now - back >= TRAFFIC_BACK_FOR:
+                    since = _silent_since.get(node_id, back)
+                    _forget_episode(node_id)
+                    await notify_node_traffic_back(
+                        node_id, *_identity(node_id), int((back - since) / 60))
             continue
+        _back_since.pop(node_id, None)
 
         if node_id not in reachable:
             continue  # every host hidden: it cannot be carrying anything
@@ -85,16 +124,20 @@ async def check_node_traffic_silence() -> None:
         if expected < BASELINE_FLOOR_BYTES_PER_HOUR:
             continue  # this hour is normally quiet for this node
 
-        last_alert = _last_alert_ts.get(node_id, 0)
-        if now - last_alert < TRAFFIC_ALERT_COOLDOWN:
+        if silence_seconds < silence_needed(expected):
+            continue  # too little traffic is missing to call it an outage
+
+        last_alert = _last_alert_ts.get(node_id)
+        if last_alert is None:
+            if collapse_reported(node_id):
+                continue  # the same fault, already told
+        elif now - last_alert < TRAFFIC_REMIND_EVERY:
             continue
 
         _last_alert_ts[node_id] = now
+        _silent_since.setdefault(node_id, last_seen)
 
-        node = node_registry.get(node_id)
-        address = getattr(node, "_address", "unknown") if node else "unknown"
-        name = registered_node_name(node_id)
-
+        address, name = _identity(node_id)
         silence_min = int(silence_seconds / 60)
         logger.warning(
             "Node %d (%s %s): no traffic for %d minutes, "
@@ -113,7 +156,47 @@ async def check_node_traffic_silence() -> None:
     stale = set(_last_traffic_ts.keys()) - set(registered_ids)
     for nid in stale:
         _last_traffic_ts.pop(nid, None)
-        _last_alert_ts.pop(nid, None)
+        _forget_episode(nid)
+
+
+def _forget_episode(node_id: int) -> None:
+    for episode in (_last_alert_ts, _silent_since, _back_since):
+        episode.pop(node_id, None)
+
+
+def _identity(node_id: int) -> tuple[str, str | None]:
+    node = node_registry.get(node_id)
+    address = getattr(node, "_address", "unknown") if node else "unknown"
+    return address, registered_node_name(node_id)
+
+
+def _duration(minutes: int) -> str:
+    hours, rest = divmod(max(0, minutes), 60)
+    return f"{hours} ч {rest} мин" if hours else f"{rest} мин"
+
+
+async def notify_node_traffic_back(
+    node_id: int,
+    address: str,
+    node_name: str | None,
+    silent_minutes: int,
+) -> None:
+    """Close the thread the silence alert opened."""
+    from app.notification.node_alerts import build_node_lines
+    from app.notification.telegram import send_message
+
+    logger.info("Node %d: traffic is back after %d minutes",
+                node_id, silent_minutes)
+    text = (
+        f"✅ <b>#TrafficSilence — трафик вернулся</b>\n"
+        f"➖➖➖➖➖➖➖➖➖\n"
+        f"{build_node_lines(node_id, address, node_name)}\n"
+        f"<b>Молчала:</b> {_duration(silent_minutes)}"
+    )
+    try:
+        await send_message(text)
+    except Exception:
+        logger.exception("Failed to send traffic-back note for node %d", node_id)
 
 
 async def notify_node_traffic_silence(
@@ -140,11 +223,11 @@ async def notify_node_traffic_silence(
         f"⚠️ <b>#TrafficSilence — нет трафика</b>\n"
         f"➖➖➖➖➖➖➖➖➖\n"
         f"{build_node_lines(node_id, address, node_name)}\n"
-        f"<b>Молчит:</b> {silence_minutes} мин\n"
+        f"<b>Молчит:</b> {_duration(silence_minutes)}\n"
         f"<b>Обычно в этот час:</b> {expected_mb:.0f} МБ\n"
         f"➖➖➖➖➖➖➖➖➖\n"
-        f"Сравнение с этим же часом прошлых дней, а не с фиксированным "
-        f"порогом: узлы, которые ночью молчат всегда, сюда не попадают.\n"
+        f"Короткие паузы на малонагруженных нодах сюда не попадают. "
+        f"Пока нода молчит, напомню раз в 12 часов, вернётся трафик — напишу.\n"
         f"Возможные причины:\n"
         f"• Marznode упал или завис\n"
         f"• gRPC-соединение разорвано\n"

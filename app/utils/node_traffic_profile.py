@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from statistics import median
 
 from sqlalchemy import text
 
@@ -95,22 +96,30 @@ def expected_now(baseline_days: int = 7) -> dict[int, float]:
 
     Yesterday's 03:00 and the one before it, not yesterday's average: the
     point is to know whether *this* hour is normally busy.
-    """
-    sql = f"""
-        SELECT node_id, COALESCE(SUM(uplink + downlink), 0) / :days
-        FROM node_usages
-        WHERE created_at < {HOUR_START} - INTERVAL 1 DAY
-          AND created_at > NOW() - INTERVAL :window DAY
-          AND HOUR(created_at) = HOUR(NOW())
-        GROUP BY node_id
+
+    The median of those days, not their mean. One day of 5.9 GB on node 14
+    made "usual" 125 MB for an hour that carries 5 MB every other day, and the
+    silence alarm spent the following week complaining about it.
     """
     days = max(1, int(baseline_days))
-    out: dict[int, float] = {}
-    for node_id, avg in _rows(sql, {"days": days, "window": days + 1}):
+    sql = f"""
+        SELECT node_id, DATE(created_at), COALESCE(SUM(uplink + downlink), 0)
+        FROM node_usages
+        WHERE created_at < {HOUR_START}
+          AND created_at >= {HOUR_START} - INTERVAL :days DAY
+          AND HOUR(created_at) = HOUR(NOW())
+        GROUP BY node_id, DATE(created_at)
+    """
+    per_day: dict[int, list[float]] = {}
+    for node_id, _day, total in _rows(sql, {"days": days}):
         if node_id is None:
             continue
-        out[int(node_id)] = float(avg or 0.0)
-    return out
+        per_day.setdefault(int(node_id), []).append(float(total or 0.0))
+    # A day with no row at all is a day of zero, not a day to leave out.
+    return {
+        node_id: float(median(totals + [0.0] * (days - len(totals))))
+        for node_id, totals in per_day.items()
+    }
 
 
 def traffic_vs_baseline(recent_hours: int = 2,
