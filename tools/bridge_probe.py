@@ -183,7 +183,7 @@ def merge(targets, per_vantage: dict, origins: dict[str, str] | None = None) -> 
     vantage got traffic out of it: RU providers filter inconsistently, and a
     host reachable from one subscriber's network is not dead just because
     another's drops it. Failures are only trusted when every vantage in that
-    audience agrees.
+    audience agrees. The entry node itself does not count among them.
 
     When no vantage represents the right audience — a hand-run scan from a
     single RU node, say — the target is judged on whatever ran and marked
@@ -215,6 +215,13 @@ def merge(targets, per_vantage: dict, origins: dict[str, str] | None = None) -> 
                 views = speaking
             else:
                 audience = "fallback"
+        # A vantage that *is* the entry reaches it over its own interface, so
+        # its pass says nothing about the road a subscriber takes. DataCheap
+        # RU-4 stayed "alive" on its own word for two days in December 2026
+        # while every address outside that data centre was cut off from it.
+        # It keeps its voice only where nobody else looked.
+        others = {k: v for k, v in views.items() if k != str(t.node_id)}
+        views = others or views
 
         good = {k: v for k, v in views.items() if v["verdict"] == "pass"}
         best = (min(good.values(), key=lambda v: v.get("elapsed", 99))
