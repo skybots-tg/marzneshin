@@ -45,7 +45,7 @@ def leg(direct=0.0, eff=None, src=SRC, dst=EXIT, dport=49443, tag="nl-1-out"):
 
 
 def reach_all(src=SRC):
-    return {(src, r): 1.0 for r in bt.RELAY_POOL}
+    return {(src, r): 1.0 for r in bt.RELAY_POOL + bt.FOREIGN_RELAYS}
 
 
 def route(src, relay, rport, dst=EXIT, dport=49443, tag="x"):
@@ -79,6 +79,17 @@ def test_the_relay_the_leg_fails_on_now_is_not_offered_again():
 def test_a_full_relay_takes_no_more():
     q = {(R50, EXIT, 49443): 1.0}
     assert bt.pick(leg(), q, reach_all(), {R50: 60}, None, None) is None
+
+
+def test_a_relay_abroad_is_taken_only_when_no_russian_one_is_good():
+    abroad = bt.FOREIGN_RELAYS[0]
+    q = {(R50, EXIT, 49443): 11 / 12, (abroad, EXIT, 49443): 1.0}
+    assert bt.pick(leg(), q, reach_all(), {}, None, None)[0] == R50
+    q[(R50, EXIT, 49443)] = 2 / 12
+    assert bt.pick(leg(), q, reach_all(), {}, None, None) == (abroad, 1.0)
+    # not towards itself, and not once the leg already fails through it
+    assert bt.pick(leg(dst=abroad), {(abroad, abroad, 49443): 1.0}, reach_all(), {}, None, None) is None
+    assert bt.pick(leg(), q, reach_all(), {}, abroad, None) is None
 
 
 def test_direct_is_offered_only_where_no_hand_kept_row_covers_the_leg():

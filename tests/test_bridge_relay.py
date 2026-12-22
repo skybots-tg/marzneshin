@@ -98,6 +98,21 @@ def test_every_chain_is_declared_so_a_rerun_replaces_it():
     assert rules.count("COMMIT") == 2
 
 
+def test_a_two_homed_relay_answers_clients_through_the_gateway_they_came_by(monkeypatch):
+    monkeypatch.setattr(brl, "TWO_HOMED", {RELAY: ("0x1e7", "100", "90")})
+    routes = brl.parse_routes(TABLE + f"10.0.0.3 {RELAY} 47202 {EXIT} 49443 dc41 nl-1-out\n")
+    rules = brl.ruleset(routes, RELAY)
+    mangle = rules[:rules.index("*nat")].splitlines()
+    assert mangle[:2] == ["*mangle", f":{brl.MARK} - [0:0]"] and mangle[-1] == "COMMIT"
+    new = [ln for ln in mangle if "CONNMARK --set-mark 0x1e7" in ln]
+    assert len(new) == 3 and all(f"-d {RELAY}/32" in ln and "--ctstate NEW" in ln for ln in new)
+    # one reply rule per far end, matched by the connection's mark
+    replies = [ln for ln in mangle if ln.endswith("-j MARK --set-mark 0x1e7")]
+    assert len(replies) == 2 and all("-m connmark --mark 0x1e7" in ln for ln in replies)
+    assert f"-s {EXIT}/32 -p tcp -m tcp --sport 49443" in replies[0]
+    assert "*mangle" not in brl.ruleset(routes, ENTRY)
+
+
 WG_TABLE = f"""
 tunnel {ENTRY} {RELAY} 10.77.3.0/30 51873
 {ENTRY}  {RELAY}  wg  {EXIT}  49443  u1 nl-1-out

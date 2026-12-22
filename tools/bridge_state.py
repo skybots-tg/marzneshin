@@ -88,6 +88,14 @@ LIVE_VERDICTS = ("pass", "wrong_geo")
 # it asks for are treated as one proven event.
 EXIT_BUSY_RATIO = 0.5
 EXIT_COLLAPSE_RATIO = 0.1
+# The ratio alone is not enough to call an exit busy. A working exit moves
+# 4-60 GB in this window; one the Russian side has been cut off from for weeks
+# keeps a few dozen megabytes a day from people abroad and from routes that do
+# not come through a bridge, and next to its own equally empty week that reads
+# as "carrying its usual load". On 22.12.2026 France (70 MB in six hours) was
+# believed over nine failing entries, and its dead hosts went back into every
+# subscription.
+EXIT_BUSY_MIN_BYTES = 512 << 20
 # Failing links to one exit before its own state is worth consulting. One leg
 # says nothing about the far end; two legs from different entries do.
 EXIT_WIDE_MIN_LINKS = 2
@@ -418,7 +426,8 @@ def _exit_conditions(links: dict[str, LinkView], traffic: dict[int, int],
             out[exit_id] = "unclear"
         elif ratio < EXIT_COLLAPSE_RATIO:
             out[exit_id] = "broken"
-        elif ratio >= EXIT_BUSY_RATIO:
+        elif (ratio >= EXIT_BUSY_RATIO
+                and traffic.get(exit_id, 0) >= EXIT_BUSY_MIN_BYTES):
             out[exit_id] = "busy"
         else:
             out[exit_id] = "unclear"
@@ -611,8 +620,13 @@ def decide(links: dict[str, LinkView], state: dict, traffic: dict[int, int],
                               and all(v == "down" for v in probed))
             # The same argument at the far end: every leg into this exit failed,
             # and the exit is carrying about as much as it always does.
+            # That only speaks for an entry some of that traffic can have come
+            # through. One that carries nothing itself -- switched off months
+            # ago, say -- is not vindicated by what others bring to the exit:
+            # on 22.12.2026 this put back hosts on four dead entries.
             far_end = exit_condition.get(link.exit_node_id)
-            exit_contested = not silent and far_end == "busy"
+            exit_contested = (not silent and far_end == "busy"
+                              and entry_bytes >= SILENT_NODE_BYTES)
             contested = node_contested or exit_contested
             # The rule that stops a hide has to be able to undo one, too. Hosts
             # hidden before the traffic began contradicting the probe otherwise

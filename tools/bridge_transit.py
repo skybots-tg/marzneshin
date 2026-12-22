@@ -12,8 +12,9 @@ This does it on a timer:
    opens fresh TLS sessions to each of its legs, the way it does now and the
    way it would without bridge_relay (transit_probe.py);
 2. a leg that stays broken for BAD_RUNS runs gets candidates: every relay in
-   RELAY_POOL measures the same ``dst:dport`` itself, and the source checks
-   it can reach the relay;
+   RELAY_POOL and FOREIGN_RELAYS measures the same ``dst:dport`` itself, and
+   the source checks it can reach the relay; one abroad is taken only when no
+   Russian relay is good enough;
 3. the best candidate that clears GOOD becomes an automatic row in
    bridge_relay.auto.routes, laid over the hand-kept table; the new relay is
    updated first, the source second (the old relay drains), the leg is
@@ -62,6 +63,13 @@ RU_FLAG = "\U0001F1F7\U0001F1FA"
 # carries the most subscribers itself, so it comes last.
 RELAY_POOL = [ip for ip in os.environ.get(
     "TRANSIT_RELAYS", "185.179.189.226,45.81.33.150,185.179.191.236").split(",") if ip]
+# The last resort, for an exit cut off from every Russian address at once: both
+# French nodes on 22.12.2026, with the best RU relay at 20%. NL-3 is open from
+# all nine entries and reaches every exit; the detour costs about 40 ms, so it
+# never competes with a Russian relay that works. It has two addresses -- see
+# bridge_relay.TWO_HOMED before adding another machine here.
+FOREIGN_RELAYS = [ip for ip in os.environ.get(
+    "TRANSIT_FOREIGN_RELAYS", "217.144.102.242").split(",") if ip]
 AUTO_PORTS = (48000, 48999)         # hand-kept rows live in 470xx-479xx
 PANEL_PORTS = (53042, 22)           # gRPC decides; SSH follows the same relay
 
@@ -160,7 +168,8 @@ def pick(leg: Leg, relay_q: dict, reach: dict, load: dict,
          now_relay: str | None, baseline_relay: str | None):
     """Best way for one broken leg: (relay or None for direct, share), or None.
 
-    Ranked by measured share first -- 12/12 beats 11/12, and that one handshake
+    A relay abroad is considered only when no other way is GOOD. Within each
+    group, ranked by measured share first -- 12/12 beats 11/12, and that one handshake
     was the whole difference between 50 and 43 for GE-2 -- then the baseline,
     then how loaded a relay already is (in steps of LOAD_STEP legs, so equal
     relays share the work instead of the first one taking all of it), then
@@ -173,7 +182,9 @@ def pick(leg: Leg, relay_q: dict, reach: dict, load: dict,
     if (baseline_relay is None and now_relay is not None
             and leg.direct is not None and leg.direct >= GOOD):
         options.append((leg.direct, 0, -1, -1, None))
-    for i, relay in enumerate(RELAY_POOL):
+    for i, relay in enumerate(RELAY_POOL + FOREIGN_RELAYS):
+        if relay in FOREIGN_RELAYS and options:
+            break
         if relay in (leg.src, leg.dst) or relay == now_relay:
             continue
         q = relay_q.get((relay, leg.dst, leg.dport))
@@ -303,13 +314,13 @@ def survey(nodes: list[dict], merged: dict):
         jobs[n["address"]] = {
             "from_config": True, "relayed": relayed.get(n["address"], []),
             "n": N_SURVEY, "timeout": TIMEOUT, "workers": 8,
-            "tcp": [[ip, 22] for ip in RELAY_POOL if ip != n["address"]]}
+            "tcp": [[ip, 22] for ip in RELAY_POOL + FOREIGN_RELAYS if ip != n["address"]]}
     jobs[PANEL_IP] = {
         "legs": [{"dst": n["address"], "dport": PANEL_PORTS[0], "sni": "",
                   "tag": f"panel {n['id']}"} for n in nodes],
         "relayed": [x for x in relayed.get(PANEL_IP, []) if x[1] == PANEL_PORTS[0]],
         "n": N_SURVEY, "timeout": TIMEOUT, "workers": 12,
-        "tcp": [[ip, 22] for ip in RELAY_POOL]}
+        "tcp": [[ip, 22] for ip in RELAY_POOL + FOREIGN_RELAYS]}
     with ThreadPoolExecutor(max_workers=8) as pool:
         answers = dict(zip(jobs, pool.map(lambda ip: probe_on(ip, jobs[ip], 420), jobs)))
     legs, reach = [], {}
@@ -431,7 +442,7 @@ def run(apply: bool, now: bool) -> int:
     for leg in legs:
         s = streaks[leg.key]
         if s["share"] is not None and s["share"] < BAD and (s["bad"] >= BAD_RUNS or now):
-            for relay in RELAY_POOL:
+            for relay in RELAY_POOL + FOREIGN_RELAYS:
                 if relay not in (leg.src, leg.dst):
                     wanted.setdefault(relay, []).append(leg)
     for k in auto:
@@ -482,7 +493,7 @@ def run(apply: bool, now: bool) -> int:
         "updated_at": int(time.time()), "duration": int(time.time() - t0),
         "machines": len(answered), "expected": len(nodes) + 1, "legs": len(legs),
         "auto_rows": len(final),
-        "relays": {ip: sum(1 for r in final.values() if r.relay == ip) for ip in RELAY_POOL},
+        "relays": {ip: sum(1 for r in final.values() if r.relay == ip) for ip in RELAY_POOL + FOREIGN_RELAYS},
         "stuck": stuck,
     })
     for key in [k for k, s in streaks.items() if s.get("seen", 0) < t0 - 7 * 86400]:

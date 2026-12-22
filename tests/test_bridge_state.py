@@ -35,7 +35,7 @@ if _TOOLS not in sys.path:
     sys.path.insert(0, _TOOLS)
 import bridge_lib as bl  # noqa: E402
 
-BUSY = bs.SILENT_NODE_BYTES * 100
+BUSY = bs.EXIT_BUSY_MIN_BYTES * 2
 LINK = "25>FR/tcp"
 
 
@@ -410,6 +410,44 @@ def test_an_exit_carrying_its_usual_load_is_believed_over_the_probe():
     assert decisions["disable"] == []
     reasons = {n["reason"] for n in decisions["links"].values()}
     assert reasons == {"exit_unreachable_but_busy"}
+
+
+def _hidden_by(targets, world):
+    """Every host of ``targets`` hidden by the automation as a dead leg."""
+    _, state, _ = run(targets, **world)
+    _, state, decisions = run(targets, state, **world)
+    assert decisions["disable"] == [t.host_id for t in targets]
+    for t in targets:
+        t.is_disabled = True
+    return state
+
+
+def test_a_nearly_idle_exit_is_not_busy_however_usual_that_is_for_it():
+    """22.12.2026: France at its usual 70 MB brought its dead hosts back."""
+    targets = legs_to_one_exit("fail")
+    world = busy_everywhere(targets)
+    world["traffic"][14] = bs.EXIT_BUSY_MIN_BYTES // 8
+    state = _hidden_by(targets, world)
+    for _ in range(bs.PASS_STREAK_TO_RESTORE + 1):
+        _, state, decisions = run(targets, state, traffic_ratio={14: 1.0}, **world)
+        assert decisions["enable"] == []
+    assert {n["reason"] for n in decisions["links"].values()} == {"link_down"}
+
+
+def test_a_busy_exit_does_not_vouch_for_an_entry_that_carries_nothing():
+    """The exit's bytes came through other entries, not through a dead one."""
+    targets = legs_to_one_exit("fail")
+    world = busy_everywhere(targets)
+    dead = targets[0]
+    world["traffic"][dead.node_id] = 0
+    world["statuses"][dead.node_id] = "unhealthy"
+    state = _hidden_by(targets, world)
+    brought_back = set()
+    for _ in range(bs.PASS_STREAK_TO_RESTORE):
+        _, state, decisions = run(targets, state, traffic_ratio={14: 0.9}, **world)
+        brought_back |= set(decisions["enable"])
+    assert brought_back == {t.host_id for t in targets[1:]}
+    assert decisions["links"][dead.link_key]["reason"] == "link_down"
 
 
 def test_an_exit_whose_traffic_collapsed_is_taken_at_the_probes_word():

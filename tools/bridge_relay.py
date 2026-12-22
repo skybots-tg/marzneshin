@@ -5,7 +5,8 @@ Some entries lose the path to part of the world while staying reachable from
 Russia: Yandex.Cloud-0 since 24.09.2026, DataCheap RU-1 / RU-1-new since
 29.09.2026. New TCP connections between them and a set of foreign addresses
 hang right after the handshake; the panel can't reach the node, the node can't
-reach its bridge exits. Another Russian node still reaches both sides, so the
+reach its bridge exits. Another node still reaches both sides -- a Russian one
+as a rule, one abroad (NL-3) for an exit cut off from all of Russia -- so the
 kernel sends those connections through it:
 
 - on the source (an entry, or the panel), nat OUTPUT DNATs dst:dport to
@@ -56,8 +57,17 @@ WG_KEY = "/etc/bridge-relay/wg.key"
 WG_MTU = 1420
 COMMENT = "bridge-relay"
 
-OUT, PRE, POST, FWD = ("BRIDGE_RELAY_OUT", "BRIDGE_RELAY_PRE",
-                       "BRIDGE_RELAY_POST", "BRIDGE_RELAY_FWD")
+OUT, PRE, POST, FWD, MARK = ("BRIDGE_RELAY_OUT", "BRIDGE_RELAY_PRE",
+                             "BRIDGE_RELAY_POST", "BRIDGE_RELAY_FWD",
+                             "BRIDGE_RELAY_MARK")
+# A relay with two public addresses that sends everything out through the
+# second one by policy routing: relay -> (fwmark, routing table, rule
+# priority). Its clients come in on the first address, and what goes back to
+# them must leave through that address's gateway, so those connections carry
+# the mark. NL-3: 217.144.102.242 comes in, 193.222.96.77 goes out; the same
+# mark and rule serve elite_web_relay.sh, and networkd keeps the rule
+# (60-elite-web-relay.conf).
+TWO_HOMED = {"217.144.102.242": ("0x1e7", "100", "90")}
 # Connections from these source ports skip the DNAT, so bridge_transit.py can
 # measure the direct path of a relayed leg. Below the ephemeral range
 # (32768-60999), so nothing else ever binds them.
@@ -196,8 +206,9 @@ def _c(tag: str) -> str:
 
 def ruleset(routes: list[Route], self_ip: str, tunnels: list[Tunnel] = ()) -> str:
     """The iptables-restore payload for one machine (chains are flushed first)."""
-    out, pre, post, fwd = [], [], [], []
+    out, pre, post, fwd, mark = [], [], [], [], []
     back: list[str] = []
+    fwmark = TWO_HOMED.get(self_ip, ("",))[0]
     for r in routes:
         if r.via_wg:
             # the source only routes (see wg_routes); the relay lets it out
@@ -220,6 +231,15 @@ def ruleset(routes: list[Route], self_ip: str, tunnels: list[Tunnel] = ()) -> st
                         f"--dport {r.dport} {_c(r.tag)} -j MASQUERADE")
             fwd.append(f"-A {FWD} -s {r.src}/32 -d {r.dst}/32 -p tcp -m tcp "
                        f"--dport {r.dport} {_c(r.tag)} -j ACCEPT")
+            if fwmark:
+                mark.append(f"-A {MARK} -s {r.src}/32 -d {self_ip}/32 -p tcp -m tcp "
+                            f"--dport {r.rport} -m conntrack --ctstate NEW {_c(r.tag)} "
+                            f"-j CONNMARK --set-mark {fwmark}")
+                reply = (f"-A {MARK} -s {r.dst}/32 -p tcp -m tcp --sport {r.dport} "
+                         f"-m connmark --mark {fwmark} {_c('reply')} "
+                         f"-j MARK --set-mark {fwmark}")
+                if reply not in mark:
+                    mark.append(reply)
             if r.src not in back:
                 back.append(r.src)
     if out:
@@ -227,7 +247,9 @@ def ruleset(routes: list[Route], self_ip: str, tunnels: list[Tunnel] = ()) -> st
                       f"{_c('probe bypass')} -j RETURN")
     fwd += [f"-A {FWD} -d {src}/32 -m conntrack --ctstate RELATED,ESTABLISHED "
             f"{_c('back')} -j ACCEPT" for src in back]
-    return "\n".join(["*nat", f":{OUT} - [0:0]", f":{PRE} - [0:0]", f":{POST} - [0:0]",
+    mangle = ["*mangle", f":{MARK} - [0:0]", *mark, "COMMIT"] if fwmark else []
+    return "\n".join([*mangle,
+                      "*nat", f":{OUT} - [0:0]", f":{PRE} - [0:0]", f":{POST} - [0:0]",
                       *out, *pre, *post, "COMMIT",
                       "*filter", f":{FWD} - [0:0]", *fwd, "COMMIT", ""])
 
@@ -375,6 +397,11 @@ def up(routes: list[Route], self_ip: str, tunnels: list[Tunnel] = (),
     for parent, chain in NAT_JUMPS:
         ensure_jump("nat", parent, chain)
     ensure_jump("filter", forward_hook(), FWD)
+    if self_ip in TWO_HOMED:
+        ensure_jump("mangle", "PREROUTING", MARK)
+        fwmark, table, prio = TWO_HOMED[self_ip]
+        if f"fwmark {fwmark} " not in run("ip", "rule", "show").stdout:
+            run("ip", "rule", "add", "fwmark", fwmark, "lookup", table, "priority", prio)
     if is_relay(routes, self_ip, tunnels):
         with open("/proc/sys/net/ipv4/ip_forward", "w") as f:
             f.write("1\n")
@@ -392,7 +419,11 @@ def down() -> str:
     for parent in ("DOCKER-USER", "FORWARD"):
         while ipt("-t", "filter", "-D", parent, "-j", FWD, check=False).returncode == 0:
             pass
-    for table, chain in (("nat", OUT), ("nat", PRE), ("nat", POST), ("filter", FWD)):
+    # the ip rule stays: elite_web_relay.sh lives by it too
+    while ipt("-t", "mangle", "-D", "PREROUTING", "-j", MARK, check=False).returncode == 0:
+        pass
+    for table, chain in (("nat", OUT), ("nat", PRE), ("nat", POST), ("filter", FWD),
+                         ("mangle", MARK)):
         ipt("-t", table, "-F", chain, check=False)
         ipt("-t", table, "-X", chain, check=False)
     for iface in existing_tunnels():
