@@ -19,6 +19,7 @@ from app.tasks.bridge_transit_monitor import check_bridge_transit
 from app.tasks.bridge_watchdog_monitor import check_bridge_watchdog
 from app.tasks.front_reach_monitor import check_front_reach
 from app.tasks.node_drift import check_node_drift
+from app.tasks.node_health_monitor import check_node_health
 from app.tasks.node_traffic_collapse import check_node_traffic_collapse
 from app.tasks.node_traffic_monitor import check_node_traffic_silence
 from app.tasks.reality_front_monitor import check_reality_fronts
@@ -75,6 +76,7 @@ _check_reality_fronts = single_instance(check_reality_fronts)
 _check_front_reach = single_instance(check_front_reach)
 _check_bridge_transit = single_instance(check_bridge_transit)
 _check_node_drift = single_instance(check_node_drift)
+_check_node_health = single_instance(check_node_health)
 
 
 def create_scheduler() -> AsyncIOScheduler:
@@ -133,6 +135,14 @@ def create_scheduler() -> AsyncIOScheduler:
     )
     scheduler.add_job(
         _check_node_traffic,
+        "interval",
+        seconds=120,
+        coalesce=True,
+        max_instances=1,
+    )
+    # Two minutes, so nodes that went down together land in one message.
+    scheduler.add_job(
+        _check_node_health,
         "interval",
         seconds=120,
         coalesce=True,

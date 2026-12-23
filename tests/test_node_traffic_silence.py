@@ -128,3 +128,14 @@ def test_one_day_of_gigabytes_is_not_the_usual(monkeypatch):
     rows += [(23, 0, 700 * MB)]  # six days with no row at all
     monkeypatch.setattr(profile, "_rows", lambda sql, params: rows)
     assert profile.expected_now() == {14: 5 * MB, 23: 0.0}
+
+
+def test_a_node_the_panel_cannot_reach_is_not_silent(fleet, monkeypatch):
+    """No connection, no reading: node_health_monitor tells that one."""
+    monkeypatch.setattr(m.downtime, "_contacts", {})
+    m.downtime.note(49, False, "connection refused")
+    assert fleet(6 * 60, busy=[30, 41, 50]) == []
+    m.downtime.note(49, True)
+    assert fleet(4, busy=[30, 41, 50]) == []        # the clock starts over
+    said = fleet(5 * 60, busy=[30, 41, 50])
+    assert [s[0] for s in said] == ["silent"]

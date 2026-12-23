@@ -40,6 +40,7 @@ def fleet(monkeypatch):
     """Парк из одной ноды с id 77 и предсказуемым ожиданием из «БД»."""
     node_drift._streak.clear()
     node_drift._last_alert.clear()
+    node_drift._repairs.clear()
     node_drift._unsupported.clear()
     node_drift._seen.clear()
 
@@ -63,6 +64,7 @@ def fleet(monkeypatch):
         node_registry._nodes.pop(77, None)
         node_drift._streak.clear()
         node_drift._last_alert.clear()
+        node_drift._repairs.clear()
         node_drift._unsupported.clear()
         node_drift._seen.clear()
 
@@ -288,3 +290,51 @@ def test_the_expectation_carries_both_digests(monkeypatch):
         users_digest([(5, ["a", "b"])]),
         keyed_users_digest([(5, "k5", ["a", "b"])]),
     )
+
+
+@pytest.fixture
+def letters(monkeypatch):
+    """Настоящий ``_notify`` с часами в руках теста: что ушло в Telegram."""
+    import sys
+    import types
+
+    node_drift._last_alert.clear()
+    node_drift._repairs.clear()
+    clock = {"now": 1_800_000_000.0}
+    sent = []
+
+    async def take(text):
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(node_drift.time, "time", lambda: clock["now"])
+    monkeypatch.setitem(sys.modules, "app.notification.telegram",
+                        types.SimpleNamespace(send_message=take))
+
+    async def repair(hours_later=0.0, repaired=True):
+        clock["now"] += hours_later * 3600
+        await node_drift._notify(14, 0, 360, repaired=repaired)
+        return sent
+
+    yield repair
+    node_drift._last_alert.clear()
+    node_drift._repairs.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_reboot_repaired_by_itself_is_not_a_letter(letters):
+    """Нода 14 перезагрузилась дважды за ночь 22.12: сверка всё вернула сама."""
+    await letters()
+    assert await letters(hours_later=5) == []
+    assert await letters(hours_later=48) == []
+
+
+@pytest.mark.asyncio
+async def test_a_node_that_keeps_losing_users_is_one_letter_a_day(letters):
+    for _ in range(20):
+        sent = await letters(hours_later=0.2)
+    assert len(sent) == 1
+    assert "Расхождений за сутки:</b> 3" in sent[0]
+    for _ in range(24):
+        sent = await letters(hours_later=1)
+    assert len(sent) == 2

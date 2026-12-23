@@ -43,7 +43,7 @@ def alarm(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "notify_unreachable", fake_open)
     monkeypatch.setattr(m, "notify_recovered", fake_closed)
     monkeypatch.setattr(m, "notify_check_stale", fake_stale)
-    monkeypatch.setattr(m, "_last_stale_alert_ts", 0.0)
+    monkeypatch.setattr(m, "_last_stale_alert_ts", float("-inf"))
     status = tmp_path / "front_reach.status"
     monkeypatch.setattr(m, "STATUS_PATH", str(status))
     monkeypatch.setattr(m, "NOTIFIED_PATH", str(tmp_path / "notified.json"))
@@ -78,7 +78,7 @@ def test_a_restart_mid_episode_does_not_repeat_it(alarm, monkeypatch):
     write(open_=[episode()])
     tick()
     # Nothing in memory survives a restart; only the file does.
-    monkeypatch.setattr(m, "_last_stale_alert_ts", 0.0)
+    monkeypatch.setattr(m, "_last_stale_alert_ts", float("-inf"))
     tick()
     assert len(sent["open"]) == 1
 

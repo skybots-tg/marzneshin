@@ -26,10 +26,14 @@ logger = logging.getLogger(__name__)
 STATUS_PATH = os.path.join(DATA_DIR, "reality_fronts.status")
 # The check runs daily. Two days without one is a stopped timer, not a slow day.
 STALE_SEC = 48 * 3600
-ALERT_COOLDOWN = 6 * 3600
+# Matches the check: the same daily report, read every hour, is not news.
+ALERT_COOLDOWN = 24 * 3600
 
-_last_alert_ts: float = 0.0
-_last_stale_alert_ts: float = 0.0
+# (node, front) -> when it was last told
+_told: dict[tuple, float] = {}
+# Not 0.0: monotonic starts at boot, and a zero reads as "told just now" for
+# the whole first cooldown after the host comes up.
+_last_stale_alert_ts: float = float("-inf")
 
 
 def _load() -> dict | None:
@@ -49,19 +53,20 @@ async def check_reality_fronts() -> None:
 
 
 async def _check_broken(report: dict) -> None:
-    global _last_alert_ts
-
-    broken = [f for f in report.get("fronts", [])
-              if "error" not in f and not f.get("usable")]
-    if not broken:
-        return
+    broken = {(f.get("node_id"), f.get("front")): f
+              for f in report.get("fronts", [])
+              if "error" not in f and not f.get("usable")}
+    for key in [k for k in _told if k not in broken]:
+        _told.pop(key)
     now = time.monotonic()
-    if now - _last_alert_ts < ALERT_COOLDOWN:
+    # One front due is enough to speak, and then all of them are named.
+    if not any(key not in _told or now - _told[key] >= ALERT_COOLDOWN
+               for key in broken):
         return
-    _last_alert_ts = now
+    _told.update(dict.fromkeys(broken, now))
 
     logger.warning("%d masking front(s) no longer usable", len(broken))
-    await notify_front_broken(broken)
+    await notify_front_broken(list(broken.values()))
 
 
 async def _check_stale(report: dict) -> None:

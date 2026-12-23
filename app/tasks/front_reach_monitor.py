@@ -30,7 +30,7 @@ NOTIFIED_PATH = os.path.join(DATA_DIR, "front_reach.notified.json")
 # The check runs every five minutes; half an hour without a status is a
 # stopped timer. A skipped run still stamps the status.
 STALE_SEC = 30 * 60
-STALE_ALERT_COOLDOWN = 6 * 3600
+STALE_ALERT_COOLDOWN = 24 * 3600
 
 RESOLUTIONS = {
     "recovered": "фронт снова отвечает",
@@ -38,7 +38,9 @@ RESOLUTIONS = {
     "node_removed": "нода удалена из панели",
 }
 
-_last_stale_alert_ts: float = 0.0
+# Not 0.0: monotonic starts at boot, and a zero reads as "told just now" for
+# the whole first cooldown after the host comes up.
+_last_stale_alert_ts: float = float("-inf")
 
 
 def _read(path: str):
@@ -152,11 +154,10 @@ async def _send(text: str) -> bool:
     from app.notification.telegram import send_message
 
     try:
-        await send_message(text)
+        return await send_message(text)
     except Exception:
         logger.exception("Failed to send front-reach alert")
         return False
-    return True
 
 
 async def notify_unreachable(episodes: list[dict]) -> bool:

@@ -32,13 +32,15 @@ NOTIFIED_PATH = os.path.join(DATA_DIR, "bridge_transit.notified.json")
 # of the relay installer holds the lock; two hours of silence is a stopped
 # timer.
 STALE_SEC = 2 * 3600
-STALE_ALERT_COOLDOWN = 6 * 3600
+STALE_ALERT_COOLDOWN = 24 * 3600
 SHOWN = 12
 # 18:00 in Moscow, next to the host-health summary.
 DIGEST_HOUR_UTC = 15
 NO_PATH_REPEAT = 12 * 3600
 
-_last_stale_alert_ts: float = 0.0
+# Not 0.0: monotonic starts at boot, and a zero reads as "told just now" for
+# the whole first cooldown after the host comes up.
+_last_stale_alert_ts: float = float("-inf")
 
 
 def _read(path: str):
@@ -161,11 +163,10 @@ async def _send(text: str) -> bool:
     from app.notification.telegram import send_message
 
     try:
-        await send_message(text)
+        return await send_message(text)
     except Exception:
         logger.exception("Failed to send bridge-transit message")
         return False
-    return True
 
 
 def _section(title: str, lines: list[str]) -> list[str]:

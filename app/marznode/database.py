@@ -3,6 +3,7 @@ import logging
 import threading
 
 from app.db import crud, GetDB, device_crud
+from app.marznode import downtime
 from app.models.node import NodeStatus
 
 logger = logging.getLogger(__name__)
@@ -103,6 +104,8 @@ class MarzNodeDB:
             _release_node_db()
 
     def set_status(self, status: NodeStatus, message: str | None = None):
+        # app.tasks.node_health_monitor decides which outages are worth a message.
+        downtime.note(self.id, status == NodeStatus.healthy, message)
         if not _acquire_node_db():
             logger.error(
                 "Node %d: skipping set_status, semaphore timeout", self.id
@@ -118,11 +121,4 @@ class MarzNodeDB:
     async def _set_unhealthy(self, message: str | None = None):
         await asyncio.to_thread(
             self.set_status, NodeStatus.unhealthy, message
-        )
-
-        from app.notification.node_alerts import notify_node_unhealthy
-
-        address = _address_cache.get(self.id, "unknown")
-        await notify_node_unhealthy(
-            self.id, address, message, node_name=node_name(self.id)
         )

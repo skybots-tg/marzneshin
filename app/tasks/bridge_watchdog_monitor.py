@@ -21,6 +21,7 @@ import os
 import time
 
 from app.services.bridge_health_service import (
+    DATA_DIR,
     FULL_SWEEP_SILENT_SEC,
     QUICK_REPORT_PATH,
     REPORT_PATH,
@@ -28,15 +29,21 @@ from app.services.bridge_health_service import (
     STATUS_PATH,
     WATCHDOG_SILENT_SEC,
 )
+from app.utils import alert_memory
 
 logger = logging.getLogger(__name__)
 
-ALERT_COOLDOWN = 6 * 3600
+NOTIFIED_PATH = os.path.join(DATA_DIR, "bridge_watchdog.notified.json")
+
+ALERT_COOLDOWN = 24 * 3600
 
 # Failures in a row after which a hide the audit is holding back stops being a
 # thin verdict. The same bar as ``HIDE_CONFIDENT_STREAK`` in
 # tools/bridge_state.py -- two hours of quick runs.
 HELD_HIDE_STREAK = 8
+# The rate limits let go by themselves within a run or two, except in a wave
+# that takes half the catalogue. Six hours of quick runs is past that.
+HELD_LIMIT_STREAK = 24
 
 # Why the audit held a hide, as a human should read it.
 HELD_REASONS = {
@@ -46,9 +53,10 @@ HELD_REASONS = {
     "rate_limit_day": "дневной лимит скрытий",
 }
 
-_last_alert_ts: float = 0.0
-_last_sweep_alert_ts: float = 0.0
-_held_alert_ts: dict[str, float] = {}
+# Not 0.0: monotonic starts at boot, and a zero reads as "told just now" for
+# the whole first cooldown after the host comes up.
+_last_alert_ts: float = float("-inf")
+_last_sweep_alert_ts: float = float("-inf")
 
 
 def _decided_age() -> int | None:
@@ -94,8 +102,13 @@ def _held_hides() -> dict[str, dict]:
     return {
         key: s for key, s in links.items()
         if s.get("verdict") == "down" and s.get("deferred")
-        and int(s.get("fail_streak") or 0) >= HELD_HIDE_STREAK
+        and int(s.get("fail_streak") or 0) >= _held_streak(s["deferred"])
     }
+
+
+def _held_streak(reason: str) -> int:
+    limited = str(reason).startswith("rate_limit")
+    return HELD_LIMIT_STREAK if limited else HELD_HIDE_STREAK
 
 
 def _visible_hosts_by_link() -> dict[str, list[tuple[int, str]]] | None:
@@ -148,23 +161,21 @@ async def _check_held_hides() -> None:
         # round to probing the hidden half: nothing in a subscription to warn
         # about.
         held = {key: s for key, s in held.items() if visible.get(key)}
-    # A link that recovered or got hidden is off the list; if it relapses,
-    # that is news again.
-    for key in list(_held_alert_ts):
-        if key not in held:
-            _held_alert_ts.pop(key, None)
-    now = time.monotonic()
-    due = {key: s for key, s in held.items()
-           if key not in _held_alert_ts
-           or now - _held_alert_ts[key] >= ALERT_COOLDOWN}
+    # Once a day per link, even if it came back in between: a leg Russia cuts
+    # and lets go goes down and up several times a day, and each time was a
+    # message about the same leg.
+    now = time.time()
+    saved = (alert_memory.load(NOTIFIED_PATH) or {}).get("held") or {}
+    told = {key: ts for key, ts in saved.items() if now - ts < ALERT_COOLDOWN}
+    due = {key: s for key, s in held.items() if key not in told}
     if not due:
         return
-    for key in due:
-        _held_alert_ts[key] = now
 
     logger.warning("bridge audit is holding %d dead link(s) for a human: %s",
                    len(due), ", ".join(sorted(due)))
-    await notify_held_hides(due, visible or {})
+    if await notify_held_hides(due, visible or {}):
+        told.update(dict.fromkeys(due, now))
+        alert_memory.save(NOTIFIED_PATH, {"held": told})
 
 
 async def _check_verdicts_silent() -> None:
@@ -272,7 +283,7 @@ async def notify_full_sweep_stale(stale_hours: int) -> None:
 
 async def notify_held_hides(held: dict[str, dict],
                             hosts_by_link: dict[str, list[tuple[int, str]]]
-                            ) -> None:
+                            ) -> bool:
     from app.config.env import TELEGRAM_ADMIN_ID
     from app.notification.telegram import send_message
 
@@ -309,6 +320,7 @@ async def notify_held_hides(held: dict[str, dict],
     )
 
     try:
-        await send_message(text)
+        return await send_message(text)
     except Exception:
         logger.exception("Failed to send bridge-watchdog alert")
+        return False

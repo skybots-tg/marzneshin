@@ -26,8 +26,8 @@ def sweep(tmp_path, monkeypatch):
         sent.append(stale_hours)
 
     monkeypatch.setattr(wd, "notify_full_sweep_stale", fake_notify)
-    monkeypatch.setattr(wd, "_last_sweep_alert_ts", 0.0)
-    monkeypatch.setattr(wd, "_last_alert_ts", 0.0)
+    monkeypatch.setattr(wd, "_last_sweep_alert_ts", float("-inf"))
+    monkeypatch.setattr(wd, "_last_alert_ts", float("-inf"))
 
     state = tmp_path / "bridge_state.json"
     report = tmp_path / "bridge_audit.json"
@@ -97,9 +97,10 @@ def held(tmp_path, monkeypatch):
 
     async def fake_notify(links, hosts_by_link):
         sent.append((links, hosts_by_link))
+        return True
 
     monkeypatch.setattr(wd, "notify_held_hides", fake_notify)
-    monkeypatch.setattr(wd, "_held_alert_ts", {})
+    monkeypatch.setattr(wd, "NOTIFIED_PATH", str(tmp_path / "notified.json"))
 
     state = tmp_path / "bridge_state.json"
     quick = tmp_path / "bridge_audit.quick.json"
@@ -182,15 +183,46 @@ def test_a_held_hide_is_not_repeated_every_quarter_hour(held):
     assert len(sent) == 1
 
 
-def test_a_relapse_after_recovery_is_news_again(held):
+def test_a_leg_that_comes_and_goes_is_news_once_a_day(held, tmp_path):
+    """FI-2 did it four times between one evening and the next (21-22.12)."""
     sent, write_links = held
-    write_links(**{HELD: link(24)})
-    asyncio.run(wd.check_bridge_watchdog())
-    write_links(**{HELD: link(0, deferred=None, verdict="up")})
-    asyncio.run(wd.check_bridge_watchdog())
+    for _ in range(4):
+        write_links(**{HELD: link(9)})
+        asyncio.run(wd.check_bridge_watchdog())
+        write_links(**{HELD: link(0, deferred=None, verdict="up")})
+        asyncio.run(wd.check_bridge_watchdog())
+    assert len(sent) == 1
+    yesterday = time.time() - wd.ALERT_COOLDOWN - 60
+    (tmp_path / "notified.json").write_text(json.dumps({"held": {HELD: yesterday}}))
     write_links(**{HELD: link(9)})
     asyncio.run(wd.check_bridge_watchdog())
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("reason", ["rate_limit_run", "rate_limit_day"])
+def test_a_hide_waiting_for_its_turn_gets_longer(held, reason):
+    sent, write_links = held
+    write_links(**{HELD: link(wd.HELD_LIMIT_STREAK - 1, deferred=reason)})
+    asyncio.run(wd.check_bridge_watchdog())
+    assert sent == []
+    write_links(**{HELD: link(wd.HELD_LIMIT_STREAK, deferred=reason)})
+    asyncio.run(wd.check_bridge_watchdog())
+    assert len(sent) == 1
+
+
+def test_a_held_hide_telegram_did_not_take_is_tried_again(held, monkeypatch):
+    sent, write_links = held
+    heard = wd.notify_held_hides
+
+    async def lost(links, hosts_by_link):
+        return False
+
+    write_links(**{HELD: link(24)})
+    monkeypatch.setattr(wd, "notify_held_hides", lost)
+    asyncio.run(wd.check_bridge_watchdog())
+    monkeypatch.setattr(wd, "notify_held_hides", heard)
+    asyncio.run(wd.check_bridge_watchdog())
+    assert len(sent) == 1
 
 
 def test_a_second_held_link_does_not_wait_for_the_first_ones_cooldown(held):

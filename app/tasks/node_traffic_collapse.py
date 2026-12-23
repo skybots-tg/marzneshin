@@ -23,12 +23,15 @@ at a working server:
   xray for a minute does not count;
 * a node the silence alarm (``node_traffic_monitor``) has already reported is
   left to it: zero traffic is both alarms at once, and one message is enough;
+* a node the panel cannot reach at all is ``node_health_monitor``'s: its traffic
+  is not gone, it is not being read;
 * and recovery is reported, so a thread that started with an alarm ends.
 """
 
 import logging
 import time
 
+from app.marznode import downtime
 from app.marznode.database import node_name as registered_node_name
 from app.marznode.registry import node_registry
 from app.tasks.node_traffic_monitor import silence_reported
@@ -56,7 +59,7 @@ RECOVERY_RATIO = 0.2
 # not one of them was broken.
 FLEET_FLOOR = 0.05
 CONFIRMATIONS = 2       # consecutive checks before the first message
-ALERT_COOLDOWN = 6 * 3600
+ALERT_COOLDOWN = 24 * 3600
 
 _streak: dict[int, int] = {}
 _alerted: dict[int, float] = {}
@@ -77,7 +80,8 @@ async def check_node_traffic_collapse() -> None:
     fleet = _fleet_ratio(readings)
 
     for node_id, reading in readings.items():
-        if node_id not in registered or node_id not in reachable:
+        if (node_id not in registered or node_id not in reachable
+                or downtime.is_down(node_id)):
             _streak.pop(node_id, None)
             continue
         if not reading.meaningful:
@@ -100,7 +104,7 @@ async def check_node_traffic_collapse() -> None:
             continue
         if silence_reported(node_id):
             continue
-        if now - _alerted.get(node_id, 0.0) < ALERT_COOLDOWN:
+        if now - _alerted.get(node_id, float("-inf")) < ALERT_COOLDOWN:
             continue
         _alerted[node_id] = now
 

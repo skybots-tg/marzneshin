@@ -32,6 +32,7 @@ starts, a reminder twice a day while it lasts, and one when it ends.
 import logging
 import time
 
+from app.marznode import downtime
 from app.marznode.database import node_name as registered_node_name
 from app.marznode.registry import node_registry
 from app.utils.node_traffic_profile import (
@@ -101,6 +102,13 @@ async def check_node_traffic_silence() -> None:
         last_seen = _last_traffic_ts.get(node_id)
 
         if last_seen is None:
+            _last_traffic_ts[node_id] = now
+            continue
+
+        if downtime.is_down(node_id) and node_id not in _last_alert_ts:
+            # Traffic is read over the same connection: no connection, no
+            # reading. That outage is node_health_monitor's to tell, and the
+            # clock starts over when the node is back.
             _last_traffic_ts[node_id] = now
             continue
 

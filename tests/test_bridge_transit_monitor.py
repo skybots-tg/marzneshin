@@ -50,7 +50,7 @@ def alarm(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "notify_no_path", fake_no_path)
     monkeypatch.setattr(m, "notify_digest", fake_digest)
     monkeypatch.setattr(m, "notify_stale", fake_stale)
-    monkeypatch.setattr(m, "_last_stale_alert_ts", 0.0)
+    monkeypatch.setattr(m, "_last_stale_alert_ts", float("-inf"))
     monkeypatch.setattr(m.time, "time", lambda: clock["now"])
 
     def tick(events, updated_at=None, hours=0.0):

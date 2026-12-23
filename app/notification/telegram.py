@@ -1,10 +1,11 @@
+import asyncio
 import logging
 
 from aiogram import Bot
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 
 from app.config import TELEGRAM_PROXY_URL
 from app.config.env import (
@@ -18,6 +19,11 @@ from app.models.notification import Notification, UserNotification
 from app.notification.helper import create_text
 
 logger = logging.getLogger(__name__)
+
+# api.telegram.org resets a connection now and then. An alarm that speaks once
+# per outage cannot afford to lose that one message to it.
+NETWORK_RETRIES = 2
+NETWORK_RETRY_DELAY = 5  # seconds
 
 
 class BotManager:
@@ -46,23 +52,43 @@ class BotManager:
 async def send_message(
     message: str,
     parse_mode=ParseMode.HTML,
-):
-    if not (bot := await BotManager.get_instance()):
-        return
+) -> bool:
+    """Send to every admin and the logs channel.
 
-    for recipient_id in (TELEGRAM_ADMIN_ID or []) + [
-        TELEGRAM_LOGGER_CHANNEL_ID
-    ]:
-        if not recipient_id:
-            continue
-        try:
-            await bot.send_message(
-                recipient_id,
-                message,
-                parse_mode=parse_mode,
-            )
-        except TelegramAPIError as e:
-            logger.error(e)
+    False when it reached nobody, so the caller may try again. One recipient
+    out of two is a success: a retry would repeat it to the one who has it.
+    """
+    if not (bot := await BotManager.get_instance()):
+        return True  # Telegram is not set up here: nothing to retry
+
+    recipients = [
+        r for r in (TELEGRAM_ADMIN_ID or []) + [TELEGRAM_LOGGER_CHANNEL_ID] if r
+    ]
+    if not recipients:
+        return True
+
+    # The channel is the only other record of what was sent, and nobody can
+    # read it back: without this line "who is spamming" is guesswork.
+    logger.info("telegram: %s", message.split("\n", 1)[0][:120])
+    delivered = False
+    for recipient_id in recipients:
+        for attempt in range(NETWORK_RETRIES + 1):
+            try:
+                await bot.send_message(
+                    recipient_id,
+                    message,
+                    parse_mode=parse_mode,
+                )
+                delivered = True
+            except TelegramNetworkError as e:
+                if attempt < NETWORK_RETRIES:
+                    await asyncio.sleep(NETWORK_RETRY_DELAY)
+                    continue
+                logger.error(e)
+            except TelegramAPIError as e:
+                logger.error(e)
+            break
+    return delivered
 
 
 def _is_event_enabled(notif: Notification) -> bool:

@@ -64,7 +64,6 @@ RECURRENT_NOTIFICATIONS_TIMEOUT = _s.notification.recurrent_notifications_timeou
 NUMBER_OF_RECURRENT_NOTIFICATIONS = _s.notification.number_of_recurrent_notifications
 NOTIFY_REACHED_USAGE_PERCENT = _s.notification.notify_reached_usage_percent
 NOTIFY_DAYS_LEFT = _s.notification.notify_days_left
-NODE_UNHEALTHY_ALERT_COOLDOWN = _s.notification.node_unhealthy_alert_cooldown
 DISABLE_RECORDING_NODE_USAGE = _s.notification.disable_recording_node_usage
 
 # Tasks

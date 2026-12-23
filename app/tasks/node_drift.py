@@ -37,8 +37,11 @@ logger = logging.getLogger(__name__)
 
 # Сколько тиков подряд расхождение должно продержаться, прежде чем чинить.
 CONFIRMATIONS = 2
-# Одна нода не должна слать письмо каждые пять минут, если течёт постоянно.
-ALERT_COOLDOWN = 3600
+# Разовое расхождение (нода перезагрузилась и поднялась пустой) сверка чинит
+# сама, и человеку с ним делать нечего. Письма стоит только повторение: столько
+# починок одной ноды за окно, и не чаще раза в окно.
+REPEATS = 3
+REPEAT_WINDOW = 24 * 3600
 # Через сколько переспросить ноду, ответившую UNIMPLEMENTED. Без этого сверку
 # после обновления ноды пришлось бы включать рестартом панели — и кто-нибудь
 # однажды потратит на это вечер, не догадавшись, почему нода молчит.
@@ -46,6 +49,8 @@ UNSUPPORTED_RETRY = 3600
 
 # node_id -> сколько тиков подряд отпечатки расходятся
 _streak: dict[int, int] = {}
+# node_id -> когда её чинили (или пытались) за последнее окно
+_repairs: dict[int, list[float]] = {}
 # node_id -> когда последний раз о нём писали
 _last_alert: dict[int, float] = {}
 # Ноды со старым marznode -> когда их об этом спросили в последний раз.
@@ -153,7 +158,14 @@ async def _notify(
     keys_only: bool = False,
 ) -> None:
     now = time.time()
-    if now - _last_alert.get(node_id, 0) < ALERT_COOLDOWN:
+    repairs = [t for t in _repairs.get(node_id, []) if now - t < REPEAT_WINDOW]
+    repairs.append(now)
+    _repairs[node_id] = repairs
+    if len(repairs) < REPEATS:
+        logger.info("node %d: расхождение %d за сутки, пока не пишем",
+                    node_id, len(repairs))
+        return
+    if now - _last_alert.get(node_id, 0) < REPEAT_WINDOW:
         return
     _last_alert[node_id] = now
 
@@ -174,15 +186,16 @@ async def _notify(
         else ""
     )
     text = (
-        f"⚠️ <b>#NodeDrift — на ноде не те юзеры</b>\n"
+        f"⚠️ <b>#NodeDrift — нода теряет юзеров</b>\n"
         f"➖➖➖➖➖➖➖➖➖\n"
         f"{build_node_lines(node_id, address, node_name(node_id))}\n"
+        f"<b>Расхождений за сутки:</b> {len(repairs)}\n"
         f"<b>На ноде:</b> {node_count}\n"
         f"<b>Ожидается:</b> {want_count}\n"
         f"{keys_note}"
         f"➖➖➖➖➖➖➖➖➖\n"
-        f"{tail} Если это повторяется на одной и той же ноде, теряются "
-        f"обновления по пути, а не разово."
+        f"{tail} Разовые расхождения сверка чинит молча, а здесь они "
+        f"повторяются: marznode перезапускается или обновления теряются по пути."
     )
     try:
         await send_message(text)

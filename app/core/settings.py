@@ -83,9 +83,6 @@ class NotificationSettings(BaseSettings):
         default=80, alias="NOTIFY_REACHED_USAGE_PERCENT"
     )
     notify_days_left: int = Field(default=3, alias="NOTIFY_DAYS_LEFT")
-    node_unhealthy_alert_cooldown: int = Field(
-        default=10800, alias="NODE_UNHEALTHY_ALERT_COOLDOWN"
-    )
     disable_recording_node_usage: bool = Field(
         default=False, alias="DISABLE_RECORDING_NODE_USAGE"
     )
