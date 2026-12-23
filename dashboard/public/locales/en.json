@@ -473,6 +473,11 @@
         "label": "Not in hosts",
         "desc": "This node's address does not appear in any of its hosts. Clients won't connect to this node — add a host pointing to this address."
       },
+      "archive": {
+        "title": "Archive ({{total}})",
+        "badge": "Archived",
+        "desc": "Two weeks with no contact, no traffic and no visible hosts. The panel brings a node back when it answers."
+      },
       "ru_unreachable": {
         "label": "Dead from Russia",
         "entry": "None of the {{total}} routes through this node answer from the audit's Russian vantages.",

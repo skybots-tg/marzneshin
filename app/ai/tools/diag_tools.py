@@ -95,12 +95,15 @@ async def check_all_nodes_health(
             "status": str(n.status),
             "connected": connected,
             "message": n.message,
+            "archived_at": str(n.archived_at) if n.archived_at else None,
             "last_status_change": str(n.last_status_change) if n.last_status_change else None,
         })
 
     from app.models.node import NodeStatus
     healthy_total = db.query(Node).filter(Node.status == NodeStatus.healthy).count()
-    unhealthy_total = db.query(Node).filter(Node.status == NodeStatus.unhealthy).count()
+    unhealthy_total = db.query(Node).filter(
+        Node.status == NodeStatus.unhealthy, Node.archived_at.is_(None)
+    ).count()
     disabled_total = db.query(Node).filter(Node.status == NodeStatus.disabled).count()
 
     return {

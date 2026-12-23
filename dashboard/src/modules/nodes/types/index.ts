@@ -70,6 +70,7 @@ export type NodeType = z.infer<typeof NodeSchema> & {
     adblock_enabled?: boolean;
     address_in_hosts?: boolean;
     ru_probe?: NodeRuProbe | null;
+    archived_at?: string | null;
 };
 
 export const DnsProviders = {

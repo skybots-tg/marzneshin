@@ -21,7 +21,9 @@ async def get_system_info(db: Session) -> dict:
 
     total_nodes = db.query(Node).count()
     healthy = db.query(Node).filter(Node.status == NodeStatus.healthy).count()
-    unhealthy = db.query(Node).filter(Node.status == NodeStatus.unhealthy).count()
+    unhealthy = db.query(Node).filter(
+        Node.status == NodeStatus.unhealthy, Node.archived_at.is_(None)
+    ).count()
     disabled = db.query(Node).filter(Node.status == NodeStatus.disabled).count()
     total_users = db.query(User).count()
     total_admins = db.query(Admin).count()

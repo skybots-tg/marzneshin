@@ -53,6 +53,7 @@ def get_nodes(
     admin: SudoAdminDep,
     status: list[NodeStatus] = Query(None),
     name: str = Query(None),
+    archived: bool | None = Query(None),
 ):
     query = db.query(Node)
 
@@ -61,6 +62,13 @@ def get_nodes(
 
     if status:
         query = query.filter(Node.status.in_(status))
+
+    # Everything by default: vpn_project reads this list and keeps an archive
+    # of its own.
+    if archived is not None:
+        query = query.filter(
+            Node.archived_at.isnot(None) if archived else Node.archived_at.is_(None)
+        )
 
     page = paginate(db, query)
     if page.items:

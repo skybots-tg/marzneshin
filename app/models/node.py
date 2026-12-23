@@ -1,3 +1,4 @@
+from datetime import datetime
 from enum import StrEnum, IntEnum
 
 from pydantic import ConfigDict, BaseModel, Field
@@ -114,6 +115,7 @@ class NodeResponse(Node):
     adblock_enabled: bool = False
     address_in_hosts: bool = True
     ru_probe: NodeRuProbe | None = None
+    archived_at: datetime | None = None
 
 
 class NodeUsageResponse(BaseModel):

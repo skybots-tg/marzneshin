@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { type ReactNode, useMemo } from "react";
 import { Button } from "@marzneshin/common/components";
 import { DataTableViewOptions } from "./components";
 import { useTranslation } from "react-i18next";
@@ -27,6 +27,10 @@ export interface EntityTableProps<T> {
     fetchEntity: ({ queryKey }: EntityQueryKeyType) => FetchEntityReturn<T>;
     onCreate?: () => void;
     onOpen?: (entity: any) => void;
+    /** Sent with every request on top of the column filters. */
+    extraFilters?: Record<string, string | undefined>;
+    /** Shown next to the "create" button. */
+    toolbar?: ReactNode;
 }
 
 export function EntityTable<T>({
@@ -37,6 +41,8 @@ export function EntityTable<T>({
     entityKey,
     onCreate,
     onOpen,
+    extraFilters,
+    toolbar,
 }: EntityTableProps<T>) {
     const { t } = useTranslation();
     const columnPrimaryFilter = usePrimaryFiltering({ column: primaryFilter });
@@ -56,7 +62,7 @@ export function EntityTable<T>({
             sortBy: sorting.sorting[0]?.id || "created_at",
             desc: sorting.sorting[0]?.desc || true,
         },
-        { filters: filters.columnsFilter }
+        { filters: { ...filters.columnsFilter, ...extraFilters } }
     ];
 
     const { data, isFetching, isError, refetch } = useQuery({
@@ -87,6 +93,7 @@ export function EntityTable<T>({
                 <div className="flex flex-col md:flex-row-reverse items-center py-4 gap-2 w-full">
                     <div className="flex flex-row items-center w-full">
                         <DataTableViewOptions table={table} />
+                        {toolbar}
                         {onCreate && (
                             <Button aria-label={`create-${entityKey}`} onClick={onCreate}>
                                 {t("create")}

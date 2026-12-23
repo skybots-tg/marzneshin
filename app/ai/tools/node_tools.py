@@ -74,6 +74,7 @@ async def get_node_info(db: Session, node_id: int) -> dict:
         "xray_version": node.xray_version,
         "connection_backend": node.connection_backend,
         "message": node.message,
+        "archived_at": str(node.archived_at) if node.archived_at else None,
         "usage_coefficient": node.usage_coefficient,
         "uplink": node.uplink,
         "downlink": node.downlink,

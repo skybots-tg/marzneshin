@@ -115,9 +115,24 @@ def _was_cancelled(exc: BaseException) -> bool:
 # fleet keeps the old cadence.
 RECONNECT_BASE_SEC = 10
 RECONNECT_MAX_SEC = 300
+# marznode keeps its users in memory, so a node that comes back lets nobody in
+# until we are back too. For about the first hour the wait stays short; past
+# that it is not a reboot any more.
+RECONNECT_SOON_SEC = 60
+RECONNECT_SOON_TRIES = 60
 # Past the first few attempts, one line in this many stays at warning level so a
 # permanent outage remains visible in the log without flooding it.
 RECONNECT_QUIET_EVERY = 20
+
+# An established TCP connection proves nothing: a node that lost power leaves it
+# open on our side, and node 14 was "healthy" through thirteen minutes of being
+# switched off (21.12.2026). So ask it something small. Two misses in a row, not
+# one: a single stall on a Russian leg is weather.
+PING_EVERY_SEC = 30
+PING_TIMEOUT_SEC = 10
+PING_MISSES = 2
+# Full lists sent in a row while changes keep landing in the middle of them.
+SYNC_PASSES = 3
 
 
 class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
@@ -157,6 +172,12 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
 
         self._pending_updates = PendingUserUpdates(node_id)
         self.synced = False
+        # The connection the users were last sent over. A different one means
+        # the node may have restarted, and a restarted node is empty.
+        self._synced_protocol = None
+        self._update_missed = False
+        self._last_ping = 0.0
+        self._ping_misses = 0
         self.usage_coefficient = usage_coefficient
         # Ring buffer of recent sync/runtime errors. Drives the AI tool
         # `get_node_recent_errors` so the agent can see *why* the node
@@ -238,7 +259,65 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
         n = self._connect_fail_streak
         if n <= 0:
             return RECONNECT_BASE_SEC
-        return min(RECONNECT_BASE_SEC * 2 ** min(n - 1, 8), RECONNECT_MAX_SEC)
+        ceiling = (RECONNECT_SOON_SEC if n <= RECONNECT_SOON_TRIES
+                   else RECONNECT_MAX_SEC)
+        return min(RECONNECT_BASE_SEC * 2 ** min(n - 1, 8), ceiling)
+
+    async def _drop_stream(self) -> None:
+        """Stop the update stream and wait for it: its ``finally`` clears
+        ``synced`` and the buffer, which must not happen after the next sync."""
+        task, self._streaming_task = self._streaming_task, None
+        if task and not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+
+    async def _answers(self) -> bool:
+        """Whether a marznode is still there behind the connection."""
+        now = time.monotonic()
+        if now - self._last_ping < PING_EVERY_SEC:
+            return True
+        self._last_ping = now
+        try:
+            await asyncio.wait_for(
+                self._stub.GetUsersDigest(Empty()), PING_TIMEOUT_SEC
+            )
+        except GRPCError:
+            pass  # an old marznode without this call, but it did answer
+        except asyncio.TimeoutError:
+            self._ping_misses += 1
+            return self._ping_misses < PING_MISSES
+        except Exception as e:  # the connection fell apart under the call
+            logger.info("Node %i: ping failed: %s", self.id, _root_cause(e))
+            return False
+        self._ping_misses = 0
+        return True
+
+    async def _check_synced(self, protocol) -> None:
+        """Take ``synced`` back if it no longer describes the node.
+
+        Any RPC reopens a lost connection by itself, so a node that restarts
+        between two turns of the loop never fails a connect: from here it looks
+        connected and synced all along, while it is up with no users at all.
+        """
+        if protocol is not self._synced_protocol:
+            logger.info(
+                "Node %i: connection was replaced, sending the users again",
+                self.id,
+            )
+        elif await self._answers():
+            return
+        else:
+            error_msg = (
+                f"no answer from {self._address}:{self._port} "
+                "on an open connection"
+            )
+            logger.warning("Node %i: %s", self.id, error_msg)
+            self._record_error("ping", error_msg)
+            await self._set_unhealthy(error_msg)
+            self._force_close_channel()
+        self._ping_misses = 0
+        await self._drop_stream()
+        self.synced = False
 
     async def _monitor_channel(self):
         if self._start_delay:
@@ -246,7 +325,9 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
         while state := self._channel._state:
             logger.debug("node %i channel state: %s", self.id, state.value)
             try:
-                await asyncio.wait_for(self._channel.__connect__(), timeout=5)
+                protocol = await asyncio.wait_for(
+                    self._channel.__connect__(), timeout=5
+                )
             except asyncio.TimeoutError:
                 error_msg = f"connection timeout (5s) to {self._address}:{self._port}"
                 self._note_connect_failure(error_msg)
@@ -288,6 +369,10 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
                 if self._streaming_task:
                     self._streaming_task.cancel()
             else:
+                if self.synced:
+                    await self._check_synced(protocol)
+                    if not self.synced:
+                        continue  # connect anew first: this one may be gone
                 if not self.synced:
                     try:
                         await self._sync()
@@ -321,6 +406,10 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
                         # half-broken state.
                         self._force_close_channel()
                     else:
+                        # Taken before the sync: had it been replaced midway,
+                        # the next turn will see that and send everything again.
+                        self._synced_protocol = protocol
+                        self._last_ping = time.monotonic()
                         self._streaming_task = asyncio.create_task(
                             self._stream_user_updates()
                         )
@@ -424,6 +513,7 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
             "allowed_fingerprints": allowed_fingerprints,
         }
         if not streaming_alive or not self.synced:
+            self._update_missed = True
             logger.warning(
                 "Node %i: dropping user update (streaming alive=%s, "
                 "synced=%s) for user id=%s",
@@ -497,8 +587,15 @@ class MarzNodeGRPCLIB(MarzNodeBase, MarzNodeDB):
     async def _sync(self):
         backends = await self._fetch_backends()
         await asyncio.to_thread(self.store_backends, backends)
-        users = await asyncio.to_thread(self.list_users)
-        await self._repopulate_users(users)
+        for _ in range(SYNC_PASSES):
+            # A change made after the list was read and before the node is
+            # synced has nowhere to go (``update_user`` drops it), so the list
+            # is sent again. No await between the check and ``synced``.
+            self._update_missed = False
+            users = await asyncio.to_thread(self.list_users)
+            await self._repopulate_users(users)
+            if not self._update_missed:
+                break
         self.synced = True
 
     async def get_logs(self, name: str = "xray", include_buffer=True):

@@ -248,7 +248,7 @@ def get_nodes_stats(db: DBDep, admin: SudoAdminDep):
         .filter(Node.status == NodeStatus.healthy)
         .count(),
         unhealthy=db.query(Node)
-        .filter(Node.status == NodeStatus.unhealthy)
+        .filter(Node.status == NodeStatus.unhealthy, Node.archived_at.is_(None))
         .count(),
     )
 

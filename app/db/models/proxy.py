@@ -240,6 +240,8 @@ class Node(Base):
     usage_coefficient = Column(
         Float, nullable=False, server_default=text("0"), default=0
     )
+    # Gone for good and out of sight, not deleted: app.services.node_archive.
+    archived_at = Column(DateTime, nullable=True)
 
     @property
     def inbound_ids(self):

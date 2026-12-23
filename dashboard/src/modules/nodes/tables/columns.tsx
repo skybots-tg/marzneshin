@@ -18,7 +18,7 @@ import {
     TooltipProvider,
     TooltipTrigger
 } from "@marzneshin/common/components"
-import { RefreshCw, ArrowLeftRight, Download, Shield, AlertTriangle } from 'lucide-react';
+import { RefreshCw, ArrowLeftRight, Download, Shield, AlertTriangle, Archive } from 'lucide-react';
 import { cn } from "@marzneshin/common/utils";
 import { useState } from "react";
 import { MigrationDialog, UpdateXrayDialog } from "@marzneshin/modules/nodes";
@@ -171,7 +171,7 @@ export const columns = (actions: ColumnActions<NodeType>): ColumnDef<NodeType>[]
         accessorKey: "status",
         header: ({ column }) => <DataTableColumnHeader title={i18n.t('status')} column={column} />,
         cell: ({ row }) => {
-            const { status, message, adblock_enabled } = row.original;
+            const { status, message, adblock_enabled, archived_at } = row.original;
             const statusBadge = status === 'unhealthy' && message ? (
                 <TooltipProvider>
                     <Tooltip>
@@ -191,6 +191,12 @@ export const columns = (actions: ColumnActions<NodeType>): ColumnDef<NodeType>[]
             return (
                 <div className="flex items-center gap-1.5 flex-wrap">
                     {statusBadge}
+                    {archived_at && (
+                        <Badge variant="outline" className="h-6 gap-1" title={i18n.t('page.nodes.archive.desc')}>
+                            <Archive className="size-3" />
+                            {i18n.t('page.nodes.archive.badge')}
+                        </Badge>
+                    )}
                     <RuUnreachableBadge node={row.original} />
                     {adblock_enabled && (
                         <Badge variant="positive" className="h-6 gap-1">
