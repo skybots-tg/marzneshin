@@ -35,6 +35,7 @@ import time
 from app.marznode import downtime
 from app.marznode.database import node_name as registered_node_name
 from app.marznode.registry import node_registry
+from app.tasks import usage_stall_monitor
 from app.utils.node_traffic_profile import (
     BASELINE_FLOOR_BYTES_PER_HOUR,
     expected_now,
@@ -96,6 +97,15 @@ async def check_node_traffic_silence() -> None:
 
     now = time.monotonic()
     registered_ids = node_registry.list_ids()
+
+    if usage_stall_monitor.recording_stalled():
+        # Nobody is reading the counters: that is one outage and it has its own
+        # alarm, not a silence of every node. The clocks start over after it.
+        for node_id in registered_ids:
+            if node_id not in _last_alert_ts:
+                _last_traffic_ts[node_id] = now
+        return
+
     usual, reachable = _context()
 
     for node_id in registered_ids:

@@ -1,11 +1,7 @@
-import logging
-import os
-import tempfile
-from functools import wraps
-
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from app.core.settings import settings
+from app.core.single_instance import single_instance
 from app.tasks import (
     aggregate_old_usages,
     check_pool_health,
@@ -23,45 +19,7 @@ from app.tasks.node_health_monitor import check_node_health
 from app.tasks.node_traffic_collapse import check_node_traffic_collapse
 from app.tasks.node_traffic_monitor import check_node_traffic_silence
 from app.tasks.reality_front_monitor import check_reality_fronts
-
-logger = logging.getLogger(__name__)
-
-_LOCK_DIR = os.path.join(tempfile.gettempdir(), "marzneshin_locks")
-os.makedirs(_LOCK_DIR, exist_ok=True)
-
-
-def single_instance(func):
-    """Prevent concurrent execution across workers using an exclusive file lock.
-
-    When multiple Uvicorn workers run the same scheduled task, only one
-    acquires the lock; the others skip that tick silently.
-    """
-    lock_path = os.path.join(_LOCK_DIR, f"{func.__name__}.lock")
-
-    @wraps(func)
-    async def wrapper(*args, **kwargs):
-        fd = None
-        try:
-            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            return
-        except OSError as exc:
-            logger.debug("Lock acquire failed for %s: %s", func.__name__, exc)
-            return
-        try:
-            return await func(*args, **kwargs)
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                os.unlink(lock_path)
-            except OSError:
-                pass
-
-    return wrapper
-
+from app.tasks.usage_stall_monitor import check_usage_recording
 
 _record_user_usages = single_instance(record_user_usages)
 _review_users = single_instance(review_users)
@@ -77,6 +35,7 @@ _check_front_reach = single_instance(check_front_reach)
 _check_bridge_transit = single_instance(check_bridge_transit)
 _check_node_drift = single_instance(check_node_drift)
 _check_node_health = single_instance(check_node_health)
+_check_usage_recording = single_instance(check_usage_recording)
 
 
 def create_scheduler() -> AsyncIOScheduler:
@@ -130,6 +89,15 @@ def create_scheduler() -> AsyncIOScheduler:
         "cron",
         hour=4,
         minute=0,
+        coalesce=True,
+        max_instances=1,
+    )
+    # Before the two traffic alarms: they read what the recording writes and
+    # stay quiet while it is this one's story.
+    scheduler.add_job(
+        _check_usage_recording,
+        "interval",
+        seconds=60,
         coalesce=True,
         max_instances=1,
     )

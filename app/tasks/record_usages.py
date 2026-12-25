@@ -5,12 +5,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sqlalchemy import and_, select, insert, update, bindparam
+from sqlalchemy import and_, select, insert, text, update, bindparam
 
 from app import marznode
 from app.db import GetDB
 from app.db.models import NodeUsage, NodeUserUsage, User
-from app.marznode import MarzNodeBase
+from app.marznode import MarzNodeBase, downtime
 from app.models.notification import UserNotification
 from app.models.user import UserResponse
 from app.notification.notifiers import notify
@@ -18,6 +18,7 @@ from app.tasks.data_usage_percent_reached import data_usage_percent_reached
 from app.config.env import DISABLE_RECORDING_NODE_USAGE
 from app.utils.async_utils import fire_and_forget
 from app.utils.device_tracker import track_user_connection
+from app.tasks import usage_stall_monitor
 from app.tasks.node_traffic_monitor import record_node_activity
 
 logger = logging.getLogger(__name__)
@@ -185,9 +186,15 @@ def drop_unknown_users(
     return filtered
 
 
+# Nodes whose last answer was an error, so that a failing one is told once and
+# not every tick.
+_stats_failed: set[int] = set()
+
+
 async def get_users_stats(
     node_id: int, node: MarzNodeBase
-) -> tuple[int, list[dict]]:
+) -> tuple[int, list[dict] | None]:
+    """What the node counted since the last call; None when it did not answer."""
     try:
         params = list()
         for stat in await asyncio.wait_for(node.fetch_users_stats(), 10):
@@ -207,9 +214,17 @@ async def get_users_stats(
                     "client_name": getattr(stat, "client_name", None) or None,
                     "user_agent": getattr(stat, "user_agent", None) or None,
                 })
+        _stats_failed.discard(node_id)
         return node_id, params
-    except:
-        return node_id, []
+    except Exception as exc:
+        # A node the panel is not connected to is reported elsewhere.
+        if node_id not in _stats_failed and not downtime.is_down(node_id):
+            logger.warning(
+                "[Node %s] No usage stats: %s", node_id,
+                str(exc) or type(exc).__name__,
+            )
+        _stats_failed.add(node_id)
+        return node_id, None
 
 
 @dataclass
@@ -394,8 +409,26 @@ def store_usages(
     return outcome
 
 
+def _check_database() -> None:
+    with GetDB() as db:
+        db.execute(text("SELECT 1"))
+
+
 async def record_user_usages():
-    """Scheduler entry point for recording user usages.
+    """Scheduler entry point: one tick, and a mark whether it got through.
+
+    The mark is what ``usage_stall_monitor`` watches. A tick that raises is
+    logged by the scheduler; its reason is kept for the alarm.
+    """
+    try:
+        await _record_tick()
+    except Exception as exc:
+        usage_stall_monitor.note_failure(f"{type(exc).__name__}: {exc}")
+        raise
+
+
+async def _record_tick():
+    """Collect the stats and store them.
 
     Stats are collected from the nodes on the event loop; the database
     pass (``store_usages``) runs in a worker thread. On prod it took
@@ -407,13 +440,21 @@ async def record_user_usages():
 
     task_t0 = time.monotonic()
 
+    # Asking a node for its stats resets them. With the database down the
+    # answer would have nowhere to go; left on the node, it waits.
+    await asyncio.to_thread(_check_database)
+
     results = await asyncio.gather(
         *[
             get_users_stats(node_id, node)
             for node_id, node in marznode.nodes.items()
         ]
     )
-    api_params = {node_id: params for node_id, params in list(results)}
+    answered = {n: params for n, params in results if params is not None}
+    if results and not answered:
+        usage_stall_monitor.note_failure("ни одна нода не отдала статистику")
+        return
+    api_params = {node_id: params or [] for node_id, params in results}
     coefficients = {
         node_id: node.usage_coefficient
         for node_id, node in marznode.node_registry.items()
@@ -421,6 +462,7 @@ async def record_user_usages():
     stats_dur = time.monotonic() - task_t0
 
     outcome = await asyncio.to_thread(store_usages, api_params, coefficients)
+    usage_stall_monitor.note_recorded()
 
     marznode.operations.send_user_update(outcome.node_updates)
     for action, user in outcome.notifications:

@@ -46,6 +46,10 @@ from app.services import bridge_health_service
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/nodes", tags=["Node"])
 
+# Under the request timeout (TIMEOUT, 25 s on prod): past it the caller has
+# long had a 504, while the call to a dead node goes on for two minutes.
+NODE_READ_TIMEOUT = 20  # seconds
+
 
 @router.get("", response_model=Page[NodeResponse])
 def get_nodes(
@@ -508,7 +512,9 @@ async def get_backend_stats(
         raise HTTPException(status_code=404, detail="Node not found")
 
     try:
-        stats = await node.get_backend_stats(backend)
+        stats = await asyncio.wait_for(
+            node.get_backend_stats(backend), NODE_READ_TIMEOUT
+        )
     except Exception:
         raise HTTPException(502)
     else:
@@ -523,7 +529,10 @@ async def get_node_xray_config(
         raise HTTPException(status_code=404, detail="Node not found")
 
     try:
-        config, config_format = await node.get_backend_config(name=backend)
+        # The admin check holds a database session until this returns.
+        config, config_format = await asyncio.wait_for(
+            node.get_backend_config(name=backend), NODE_READ_TIMEOUT
+        )
     except Exception:
         raise HTTPException(status_code=502, detail="Node isn't responsive")
     else:

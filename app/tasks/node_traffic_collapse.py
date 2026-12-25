@@ -34,6 +34,7 @@ import time
 from app.marznode import downtime
 from app.marznode.database import node_name as registered_node_name
 from app.marznode.registry import node_registry
+from app.tasks import usage_stall_monitor
 from app.tasks.node_traffic_monitor import silence_reported
 from app.utils.node_traffic_profile import (
     nodes_with_visible_hosts,
@@ -71,6 +72,10 @@ def collapse_reported(node_id: int) -> bool:
 
 
 async def check_node_traffic_collapse() -> None:
+    if usage_stall_monitor.history_disturbed():
+        # The hours it compares hold nothing, or half a day in one of them.
+        _streak.clear()
+        return
     readings = traffic_vs_baseline(recent_hours=2, baseline_days=7)
     if not readings:
         return
